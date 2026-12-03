@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -204,13 +205,22 @@ func TestAdmissionForgedAnnotation(t *testing.T) {
 	m = waitResolved(t, m.Name)
 	ns := newNamespace(t, nil)
 	key := v1.AnnotationResolvedPrefix + fam
-	forged := m.Name + ";rank=10;src=image;mount=/etc"
+	forged := m.Name + ";rank=10;mount=/etc"
 
 	reject(t, func() *corev1.Pod {
 		p := newPod(ns, "")
 		p.Annotations[key] = forged
 		return p
-	}, "requires "+key, "modules.isambard.ac.uk/containers must list the containers selected")
+	}, "requires "+key, "require modules.isambard.ac.uk/load")
+
+	okMod := imageModule(newFamily("forge-ok"), "1")
+	create(t, okMod)
+	waitResolved(t, okMod.Name)
+	reject(t, func() *corev1.Pod {
+		p := newPod(ns, okMod.Name)
+		p.Annotations[key] = forged
+		return p
+	}, "requires "+key)
 
 	// Loading the module overwrites the forged value with the real one.
 	admit(t, func() *corev1.Pod {
@@ -340,7 +350,51 @@ func TestModuleGuards(t *testing.T) {
 	bad.Spec.Source.Image.Reference = "docker.io/evil/nccl" + digest()
 	expectCreateError(t, bad, "is not in an allowed registry")
 
-	expectCreateError(t, imageModule(newFamily("guard"), "1", withEnv("MY_VAR", "x")), "env.set name MY_VAR must start with one of")
+	// Prefix boundary: registry.test/modules-evil must not match registry.test/modules/.
+	badPrefix := imageModule(newFamily("guard"), "2")
+	badPrefix.Spec.Source.Image.Reference = "registry.test/modules-evil/nccl" + digest()
+	expectCreateError(t, badPrefix, "is not in an allowed registry")
+
+	// By default (envPrefixAllowlist: []), any non-reserved env.set name is allowed.
+	create(t, imageModule(newFamily("guard"), "1", withEnv("CXI_FORK_SAFE", "1", "MPICH_GPU_SUPPORT_ENABLED", "1")))
+
+	// When envPrefixAllowlist is configured, unlisted prefixes are rejected.
+	pol := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	if err := k8s.Get(ctx, client.ObjectKey{Name: "module-guards.modules.isambard.ac.uk"}, pol); err != nil {
+		t.Fatal(err)
+	}
+	var idx int
+	for i, v := range pol.Spec.Variables {
+		if v.Name == "envPrefixes" {
+			idx = i
+			break
+		}
+	}
+	origExpr := pol.Spec.Variables[idx].Expression
+	t.Cleanup(func() {
+		cur := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+		if err := k8s.Get(ctx, client.ObjectKey{Name: pol.Name}, cur); err == nil {
+			cur.Spec.Variables[idx].Expression = origExpr
+			_ = k8s.Update(ctx, cur)
+		}
+	})
+	pol.Spec.Variables[idx].Expression = `["NCCL_","FI_"]`
+	if err := k8s.Update(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, func() error {
+		m := imageModule(newFamily("guard"), "1", withEnv("MY_VAR", "x"))
+		err := k8s.Create(ctx, m)
+		if err == nil {
+			_ = k8s.Delete(ctx, m)
+			return fmt.Errorf("MY_VAR was still allowed before envPrefixAllowlist policy refreshed")
+		}
+		if !strings.Contains(err.Error(), "env.set name MY_VAR must start with one of") {
+			return err
+		}
+		return nil
+	})
+	create(t, imageModule(newFamily("guard"), "1", withEnv("NCCL_DEBUG", "WARN")))
 }
 
 func TestModuleOneDefaultPerFamily(t *testing.T) {
@@ -372,15 +426,55 @@ func TestAdmissionForgedAnnotationUnderOtherKey(t *testing.T) {
 	m := imageModule(fam, "1", withAccess(map[string]string{"tier": "gold"}))
 	create(t, m)
 	m = waitResolved(t, m.Name)
+	okMod := imageModule(newFamily("ok"), "1")
+	create(t, okMod)
+	waitResolved(t, okMod.Name)
 	ns := newNamespace(t, nil)
-	// The restricted module's value filed under an unrelated family key would
-	// otherwise reference no Module and escape the consistency check.
+
+	// Unrelated family key.
 	other := v1.AnnotationResolvedPrefix + newFamily("other")
 	reject(t, func() *corev1.Pod {
-		p := newPod(ns, "")
+		p := newPod(ns, okMod.Name)
 		p.Annotations[other] = m.Status.Resolved.Annotations[v1.AnnotationResolvedPrefix+fam]
 		return p
-	}, "must name a module of family")
+	}, "must name a module of family", "must name a module of its key's family", "not permitted in namespace")
+
+	// Hyphenated family prefix key: "resolved.../hyp" with "hyp-<seq>-sub-1;..."
+	// passes a naive prefix check, so pod-consistency catches the misfiling and ACL.
+	hypPrefix := newFamily("hyp")
+	hypFam := hypPrefix + "-sub"
+	hypMod := imageModule(hypFam, "1", withAccess(map[string]string{"tier": "gold"}))
+	create(t, hypMod)
+	hypMod = waitResolved(t, hypMod.Name)
+	reject(t, func() *corev1.Pod {
+		p := newPod(ns, okMod.Name)
+		p.Annotations[v1.AnnotationResolvedPrefix+hypPrefix] = hypMod.Status.Resolved.Annotations[v1.AnnotationResolvedPrefix+hypFam]
+		return p
+	}, "must name a module of its key's family", "not permitted in namespace")
+
+	hypFree := imageModule(hypFam, "2")
+	create(t, hypFree)
+	hypFree = waitResolved(t, hypFree.Name)
+	reject(t, func() *corev1.Pod {
+		p := newPod(ns, okMod.Name)
+		p.Annotations[v1.AnnotationResolvedPrefix+hypPrefix] = hypFree.Status.Resolved.Annotations[v1.AnnotationResolvedPrefix+hypFam]
+		return p
+	}, "must name a module of its key's family")
+
+	// Nonexistent module annotation without a matching mounted image volume.
+	reject(t, func() *corev1.Pod {
+		p := newPod(ns, okMod.Name)
+		p.Annotations[v1.AnnotationResolvedPrefix+"ghost"] = "ghost-1;rank=10;mount=/opt/modules/ghost/1"
+		return p
+	}, "has no matching read-only image volume mount")
+}
+
+func TestAdmissionReleaseNamespaceExempt(t *testing.T) {
+	p := newPod(modulesNamespace, "doesnotexist-1")
+	create(t, p)
+	if len(p.Spec.Volumes) != 0 {
+		t.Errorf("control-plane namespace pod should not be mutated: %+v", p.Spec.Volumes)
+	}
 }
 
 func TestAdmissionStatusSubresourceCannotChangeAnnotations(t *testing.T) {
@@ -390,7 +484,7 @@ func TestAdmissionStatusSubresourceCannotChangeAnnotations(t *testing.T) {
 	m = waitResolved(t, m.Name)
 	ns := newNamespace(t, nil)
 	p := admit(t, func() *corev1.Pod { return newPod(ns, m.Name) }, hasAnnotations(m.Status.Resolved.Annotations))
-	patch := []byte(`{"metadata":{"annotations":{"` + v1.AnnotationResolvedPrefix + fam + `":"forged;src=pvc:x/y"}}}`)
+	patch := []byte(`{"metadata":{"annotations":{"` + v1.AnnotationResolvedPrefix + fam + `":"forged;mount=/opt/modules/` + fam + `/1"}}}`)
 	err := k8s.Status().Patch(ctx, p, client.RawPatch(types.MergePatchType, patch))
 	if err == nil || !strings.Contains(err.Error(), "cannot be changed after the pod is created") {
 		t.Fatalf("status patch of module annotations: err = %v", err)

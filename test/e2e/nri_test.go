@@ -18,23 +18,12 @@ import (
 	v1 "github.com/isambard-sc/k8s-modules/api/v1alpha1"
 )
 
-const (
-	clientImage    = "kind-registry:5000/fakefabric-client:dev"
-	clientOldImage = "kind-registry:5000/fakefabric-client-old:dev"
-)
-
 func createModule(t *testing.T, c client.Client, m *v1.Module) {
 	t.Helper()
 	_ = c.Delete(ctx, m.DeepCopy())
 	waitFor(t, 30*time.Second, func() error { return c.Create(ctx, m.DeepCopy()) })
 	t.Cleanup(func() { _ = c.Delete(ctx, m) })
 	waitReason(t, c, m.Name, "Resolved")
-}
-
-func hostFabric(version string, prefer ...string) *v1.Module {
-	return &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: "fakefabric-" + version},
-		Spec: v1.ModuleSpec{Family: "fakefabric", Version: version, Source: v1.ModuleSource{Host: &v1.HostSource{
-			Discover: v1.HostDiscover{Roots: []string{"libfakefabric.so.1"}}, PreferHost: prefer}}}}
 }
 
 // waitContainerError waits until the pod's container fails to start with a
@@ -72,59 +61,37 @@ func terminatedMsg(s corev1.ContainerState) string {
 
 func TestNRIImageModuleEnv(t *testing.T) {
 	c := newClient(t)
+	createModule(t, c, &v1.Module{
+		ObjectMeta: metav1.ObjectMeta{Name: "e2e-path-1"},
+		Spec: v1.ModuleSpec{
+			Family:  "e2e-path",
+			Version: "1",
+			Source:  v1.ModuleSource{Image: v1.ImageSource{Reference: ncclImage(t, c)}},
+			Env: &v1.ModuleEnv{PrependPath: map[string]v1.PathList{
+				v1.EnvLDLibraryPath: {"lib"},
+				v1.EnvPath:          {"bin"},
+			}},
+		},
+	})
 	ns := namespace(t, c, "e2e-nri-env")
-	runPodSpec(t, c, shellPod(ns, "env", "docker.io/library/busybox:1.37", "nccl-2.29.2", `
-case "$LD_LIBRARY_PATH" in /opt/modules/nccl/2.29.2/lib*) ;; *) echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"; exit 1;; esac
-test "$BRICS_MODULES" = nccl-2.29.2`))
-}
-
-func TestNRIHostModule(t *testing.T) {
-	c := newClient(t)
-	createModule(t, c, hostFabric("host"))
-	ns := namespace(t, c, "e2e-nri-host")
-	runPodSpec(t, c, shellPod(ns, "host", clientImage, "fakefabric-host", `
-test -f /opt/modules/fakefabric/host/lib/libfakefabric.so.1
-test -f /opt/modules/fakefabric/host/deps/libfakedep.so.1
-ldconfig -p | grep -q /opt/modules/fakefabric/host/deps/libfakedep.so.1
-out=$(fakefabric-check); echo "$out"; test "$out" = fakedep=image`))
-}
-
-func TestNRIPreferHost(t *testing.T) {
-	c := newClient(t)
-	createModule(t, c, hostFabric("prefer", "libfakedep.so.1"))
-	ns := namespace(t, c, "e2e-nri-prefer")
-	runPodSpec(t, c, shellPod(ns, "prefer", clientImage, "fakefabric-prefer", `
-out=$(fakefabric-check); echo "$out"; test "$out" = fakedep=host`))
-}
-
-func TestNRIGlibcTooOld(t *testing.T) {
-	c := newClient(t)
-	createModule(t, c, hostFabric("host"))
-	ns := namespace(t, c, "e2e-nri-glibc")
-	p := shellPod(ns, "old", clientOldImage, "fakefabric-host", "fakefabric-check")
-	waitFor(t, 30*time.Second, func() error { return c.Create(ctx, p) })
-	t.Cleanup(func() { _ = c.Delete(ctx, p) })
-	waitContainerError(t, c, p, "module fakefabric-host needs GLIBC_2.36")
+	runPodSpec(t, c, shellPod(ns, "env", "docker.io/library/busybox:1.37", "e2e-path-1", `
+case "$LD_LIBRARY_PATH" in /opt/modules/e2e-path/1/lib*) ;; *) echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"; exit 1;; esac
+case "$PATH" in /opt/modules/e2e-path/1/bin:*) ;; *) echo "PATH=$PATH"; exit 1;; esac
+command -v true >/dev/null
+test "$ISAMBARD_MODULES" = e2e-path-1`))
 }
 
 func TestNRIMaskPaths(t *testing.T) {
 	c := newClient(t)
-	createModule(t, c, &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: "e2e-mask-1"},
-		Spec: v1.ModuleSpec{Family: "e2e-mask", Version: "1", MaskPaths: []string{"/opt/masked"},
-			Source: v1.ModuleSource{Image: &v1.ImageSource{Reference: ncclImage(t, c)}}}})
+	img := ncclImage(t, c)
+	createModule(t, c, &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: "e2e-maska-1"},
+		Spec: v1.ModuleSpec{Family: "e2e-maska", Version: "1", MaskPaths: []string{"/var/spool"},
+			Source: v1.ModuleSource{Image: v1.ImageSource{Reference: img}}}})
+	createModule(t, c, &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: "e2e-maskb-1"},
+		Spec: v1.ModuleSpec{Family: "e2e-maskb", Version: "1", MaskPaths: []string{"/var/spool"},
+			Source: v1.ModuleSource{Image: v1.ImageSource{Reference: img}}}})
 	ns := namespace(t, c, "e2e-nri-mask")
-	runPodSpec(t, c, shellPod(ns, "mask", clientImage, "e2e-mask-1", `test ! -e /opt/masked/secret`))
-}
-
-func TestNRIPVCModule(t *testing.T) {
-	c := newClient(t)
-	createModule(t, c, &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: "e2e-pvc-1"},
-		Spec: v1.ModuleSpec{Family: "e2e-pvc", Version: "1",
-			Source: v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "spack-apps", SubPath: "."}}}})
-	ns := namespace(t, c, "e2e-nri-pvc")
-	runPodSpec(t, c, shellPod(ns, "pvc", "docker.io/library/busybox:1.37", "e2e-pvc-1", `
-test -f /opt/modules/e2e-pvc/1/lib/libpvc.so
-! touch /opt/modules/e2e-pvc/1/x 2>/dev/null`))
+	runPodSpec(t, c, shellPod(ns, "mask", "docker.io/library/busybox:1.37", "e2e-maska-1,e2e-maskb-1", `test -z "$(ls -A /var/spool)"`))
 }
 
 func TestNRIFailClosed(t *testing.T) {
@@ -156,7 +123,7 @@ func TestNRIFailClosed(t *testing.T) {
 		setSelector(nil)
 		waitFor(t, 3*time.Minute, dsReady(int32(len(nodes.Items))))
 	})
-	setSelector(map[string]string{"brics-test/nowhere": "true"})
+	setSelector(map[string]string{"isambard-test/nowhere": "true"})
 	waitFor(t, 2*time.Minute, func() error {
 		pods := &corev1.PodList{}
 		if err := c.List(ctx, pods, client.InNamespace(ds.Namespace), client.MatchingLabels{"app.kubernetes.io/name": "module-nri"}); err != nil {
@@ -179,46 +146,42 @@ func TestNRIFailClosed(t *testing.T) {
 	runPodSpec(t, c, plain)
 }
 
-func TestNRINodeReportAndLabels(t *testing.T) {
+func TestNRIEphemeralContainer(t *testing.T) {
 	c := newClient(t)
-	createModule(t, c, hostFabric("host"))
-	nodes := &corev1.NodeList{}
-	if err := c.List(ctx, nodes); err != nil {
+	_ = ncclImage(t, c)
+	ns := namespace(t, c, "e2e-nri-ephemeral")
+	p := shellPod(ns, "target", "docker.io/library/busybox:1.37", "nccl-2.29.2", "sleep 300")
+	waitFor(t, 30*time.Second, func() error { return c.Create(ctx, p.DeepCopy()) })
+	t.Cleanup(func() { _ = c.Delete(ctx, p) })
+	waitFor(t, 2*time.Minute, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(p), p); err != nil {
+			return err
+		}
+		if p.Status.Phase != corev1.PodRunning {
+			return fmt.Errorf("pod phase = %s", p.Status.Phase)
+		}
+		return nil
+	})
+	p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name:    "debug",
+			Image:   "docker.io/library/busybox:1.37",
+			Command: []string{"sh", "-ec", `test -r /opt/modules/nccl/2.29.2/lib/libnccl.so.2 && case "$LD_LIBRARY_PATH" in */opt/modules/nccl/2.29.2/lib*) ;; *) exit 1;; esac && test "$ISAMBARD_MODULES" = nccl-2.29.2`},
+		},
+	}}
+	if err := c.SubResource("ephemeralcontainers").Update(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	var hash string
-	for _, n := range nodes.Items {
-		waitFor(t, 2*time.Minute, func() error {
-			r := &v1.ModuleNodeReport{}
-			if err := c.Get(ctx, client.ObjectKey{Name: n.Name}, r); err != nil {
-				return err
-			}
-			for _, m := range r.Status.Modules {
-				if m.Module != "fakefabric-host" {
-					continue
-				}
-				if !m.Ready {
-					return fmt.Errorf("node %s: not ready: %s", n.Name, m.Message)
-				}
-				if hash == "" {
-					hash = m.ClosureHash
-				}
-				if m.ClosureHash != hash {
-					return fmt.Errorf("node %s hash %s differs from %s", n.Name, m.ClosureHash, hash)
-				}
-				return nil
-			}
-			return fmt.Errorf("node %s: fakefabric-host not reported", n.Name)
-		})
-		waitFor(t, time.Minute, func() error {
-			node := &corev1.Node{}
-			if err := c.Get(ctx, client.ObjectKey{Name: n.Name}, node); err != nil {
-				return err
-			}
-			if node.Labels[v1.LabelHostPrefix+"fakefabric"] != "true" {
-				return fmt.Errorf("node %s lacks %sfakefabric", n.Name, v1.LabelHostPrefix)
-			}
-			return nil
-		})
-	}
+	waitFor(t, 2*time.Minute, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(p), p); err != nil {
+			return err
+		}
+		if len(p.Status.EphemeralContainerStatuses) == 0 || p.Status.EphemeralContainerStatuses[0].State.Terminated == nil {
+			return fmt.Errorf("ephemeral status = %+v", p.Status.EphemeralContainerStatuses)
+		}
+		if code := p.Status.EphemeralContainerStatuses[0].State.Terminated.ExitCode; code != 0 {
+			t.Fatalf("ephemeral container exit code = %d: %+v", code, p.Status.EphemeralContainerStatuses[0].State.Terminated)
+		}
+		return nil
+	})
 }

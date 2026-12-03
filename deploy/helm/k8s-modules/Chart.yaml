@@ -1,7 +1,7 @@
 apiVersion: v2
 name: k8s-modules
-description: Module CRD, controller and admission policies for loading shared-library modules into pods
+description: Module CRD, controller, admission policies and NRI plugin for loading OCI image modules into pods
 type: application
-version: 0.1.0
-appVersion: "0.1.0"
+version: 0.2.0
+appVersion: "0.2.0"
 kubeVersion: ">=1.36.0-0"

@@ -65,29 +65,34 @@ func run(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if err := installManifests(); err != nil {
+		fmt.Fprintln(os.Stderr, "installing manifests:", err)
+		return 1
+	}
 
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+	// Run the controller using its real chart ServiceAccount RBAC.
+	mgrCfg := rest.CopyConfig(cfg)
+	mgrCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:" + modulesNamespace + ":module-controller",
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + modulesNamespace, "system:authenticated"},
+	}
+	mgr, err := ctrl.NewManager(mgrCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
-		Cache:                  controller.CacheOptions(modulesNamespace),
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := (&controller.ModuleReconciler{Client: mgr.GetClient(), ModulesNamespace: modulesNamespace}).SetupWithManager(mgr); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	if err := (&controller.NodeLabelReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.ModuleReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	go func() { _ = mgr.Start(ctx) }()
 
-	if err := installPolicies(); err != nil {
-		fmt.Fprintln(os.Stderr, "installing policies:", err)
+	if err := waitForPolicies(); err != nil {
+		fmt.Fprintln(os.Stderr, "waiting for policies:", err)
 		return 1
 	}
 	return m.Run()

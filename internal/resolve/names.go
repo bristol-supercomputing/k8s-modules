@@ -41,28 +41,22 @@ func EnvAnnotationKey(name string) string { return v1.AnnotationEnvPrefix + name
 // AnnotationValue is the canonical resolved.modules.isambard.ac.uk/<family> value.
 func AnnotationValue(m *v1.Module, rank int) string {
 	mount := MountPath(m)
-	parts := []string{m.Name, "rank=" + strconv.Itoa(rank)}
-	src := m.Spec.Source
-	switch {
-	case src.Image != nil:
-		parts = append(parts, "src=image")
-	case src.Host != nil:
-		parts = append(parts, "src=host")
-	case src.PVC != nil:
-		parts = append(parts, "src=pvc:"+src.PVC.ClaimName+"/"+src.PVC.SubPath)
-	}
-	parts = append(parts, "mount="+mount)
+	parts := []string{m.Name, "rank=" + strconv.Itoa(rank), "mount=" + mount}
 
-	var libs []string
-	if src.Host != nil {
-		libs = []string{mount + "/lib"}
-	} else if m.Spec.Env != nil {
+	var libs, bins []string
+	if m.Spec.Env != nil {
 		for _, p := range m.Spec.Env.PrependPath[v1.EnvLDLibraryPath] {
 			libs = append(libs, path.Join(mount, p))
+		}
+		for _, p := range m.Spec.Env.PrependPath[v1.EnvPath] {
+			bins = append(bins, path.Join(mount, p))
 		}
 	}
 	if len(libs) > 0 {
 		parts = append(parts, "lib="+strings.Join(libs, ":"))
+	}
+	if len(bins) > 0 {
+		parts = append(parts, "bin="+strings.Join(bins, ":"))
 	}
 	if len(m.Spec.MaskPaths) > 0 {
 		parts = append(parts, "mask="+strings.Join(m.Spec.MaskPaths, ":"))

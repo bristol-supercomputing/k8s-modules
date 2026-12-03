@@ -2,7 +2,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
 metadata:
   name: modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   paramKind: {apiVersion: modules.isambard.ac.uk/v1alpha1, kind: Module}
@@ -13,26 +13,26 @@ spec:
   matchConditions:
   - name: has-load
     expression: "has(object.metadata.annotations) && 'modules.isambard.ac.uk/load' in object.metadata.annotations"
+  - name: module-requested-and-resolved
+    expression: >-
+      has(params.status) && has(params.status.resolved) && (
+        params.metadata.name in object.metadata.annotations['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != '') ||
+        (has(params.metadata.labels) && 'modules.isambard.ac.uk/default' in params.metadata.labels &&
+         params.metadata.labels['modules.isambard.ac.uk/default'] == 'true' &&
+         params.spec.family in object.metadata.annotations['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != ''))
+      )
   variables:
-  - name: requested
-    expression: "object.metadata.annotations['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != '')"
-  - name: isDefault
-    expression: "has(params.metadata.labels) && 'modules.isambard.ac.uk/default' in params.metadata.labels && params.metadata.labels['modules.isambard.ac.uk/default'] == 'true'"
-  - name: isRequested
-    expression: "params.metadata.name in variables.requested || (params.spec.family in variables.requested && variables.isDefault)"
   - name: nsAllowed
     expression: >-
       !has(params.spec.access) || !has(params.spec.access.matchLabels) ||
       params.spec.access.matchLabels.all(k, has(namespaceObject.metadata.labels) &&
         k in namespaceObject.metadata.labels && namespaceObject.metadata.labels[k] == params.spec.access.matchLabels[k])
-  - name: applies
-    expression: "has(params.status) && has(params.status.resolved) && variables.isRequested && variables.nsAllowed"
   - name: volumes
-    expression: "variables.applies && has(params.status.resolved.volumes) ? params.status.resolved.volumes : []"
+    expression: "variables.nsAllowed && has(params.status.resolved.volumes) ? params.status.resolved.volumes : []"
   - name: mounts
-    expression: "variables.applies && has(params.status.resolved.mounts) ? params.status.resolved.mounts : []"
+    expression: "variables.nsAllowed && has(params.status.resolved.mounts) ? params.status.resolved.mounts : []"
   - name: env
-    expression: "variables.applies && has(params.status.resolved.env) ? params.status.resolved.env : []"
+    expression: "variables.nsAllowed && has(params.status.resolved.env) ? params.status.resolved.env : []"
   - name: selected
     expression: >-
       'modules.isambard.ac.uk/load-containers' in object.metadata.annotations ?
@@ -40,12 +40,23 @@ spec:
         object.spec.containers.map(c, c.name)
   - name: targets
     expression: "object.spec.containers.filter(c, c.name in variables.selected)"
+  - name: reqPluginsRaw
+    expression: "'required-plugins.noderesource.dev/pod' in object.metadata.annotations ? object.metadata.annotations['required-plugins.noderesource.dev/pod'].trim() : ''"
+  - name: existingPlugins
+    expression: >-
+      variables.reqPluginsRaw.matches('^\\[\\s*"[A-Za-z0-9._-]+"(\\s*,\\s*"[A-Za-z0-9._-]+")*\\s*\\]$') ?
+        variables.reqPluginsRaw.substring(1, variables.reqPluginsRaw.size() - 1).split(',').map(s, s.trim()) : []
+  - name: requiredPlugins
+    expression: >-
+      '"modules"' in variables.existingPlugins ?
+        '[' + variables.existingPlugins.join(',') + ']' :
+        '[' + (variables.existingPlugins + ['"modules"']).join(',') + ']'
   reinvocationPolicy: IfNeeded
   mutations:
   - patchType: ApplyConfiguration
     applyConfiguration:
       expression: >-
-        !variables.applies ? Object{} :
+        !variables.nsAllowed ? Object{} :
         Object{
           metadata: Object.metadata{annotations: params.status.resolved.annotations},
           spec: Object.spec{
@@ -63,11 +74,11 @@ spec:
   - patchType: ApplyConfiguration
     applyConfiguration:
       expression: >-
-        !variables.applies ? Object{} :
+        !variables.nsAllowed ? Object{} :
         Object{
           metadata: Object.metadata{annotations: {
             'modules.isambard.ac.uk/containers': variables.targets.map(c, c.name).join(','),
-            'required-plugins.noderesource.dev/pod': '["modules"]'
+            'required-plugins.noderesource.dev/pod': variables.requiredPlugins
           }}
         }
 ---
@@ -75,7 +86,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding
 metadata:
   name: modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   policyName: modules.isambard.ac.uk
   paramRef: {selector: {}, parameterNotFoundAction: Allow}

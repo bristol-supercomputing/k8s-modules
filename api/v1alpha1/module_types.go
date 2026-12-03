@@ -12,13 +12,14 @@ const (
 
 	MountRoot        = "/opt/modules"
 	EnvLDLibraryPath = "LD_LIBRARY_PATH"
+	EnvPath          = "PATH"
+	EnvLoadedModules = "ISAMBARD_MODULES"
 
 	AnnotationContainers      = "modules.isambard.ac.uk/containers"
 	AnnotationLoadContainers  = "modules.isambard.ac.uk/load-containers"
 	AnnotationRequiredPlugins = "required-plugins.noderesource.dev/pod"
 	RequiredPluginsValue      = `["modules"]`
 	NRIPluginName             = "modules"
-	LabelHostPrefix           = "modules.isambard.ac.uk/host-"
 
 	ConditionResolved     = "Resolved"
 	ConditionConflictFree = "ConflictFree"
@@ -48,7 +49,7 @@ type ModuleSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
 	Family string `json:"family"`
 	// +kubebuilder:validation:MaxLength=20
-	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Version string `json:"version"`
 
 	Source ModuleSource `json:"source"`
@@ -64,76 +65,44 @@ type ModuleSpec struct {
 	// +optional
 	Env *ModuleEnv `json:"env,omitempty"`
 
-	// MaskPaths are absolute container paths, applied in phase 3.
+	// MaskPaths are absolute container directory paths hidden under an empty read-only tmpfs.
 	// +optional
+	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
 	// +kubebuilder:validation:items:MaxLength=256
-	// +kubebuilder:validation:items:Pattern=`^/[A-Za-z0-9._/+-]*$`
+	// +kubebuilder:validation:items:Pattern=`^/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$`
+	// +kubebuilder:validation:XValidation:rule="self.all(p, !p.split('/').exists(s, s == '.' || s == '..'))",message="maskPaths entries must not contain '.' or '..' segments"
+	// +kubebuilder:validation:XValidation:rule="self.all(p, p != '/opt' && p != '/opt/modules' && !p.startsWith('/opt/modules/') && p != '/proc' && !p.startsWith('/proc/') && p != '/sys' && !p.startsWith('/sys/') && p != '/dev' && !p.startsWith('/dev/'))",message="maskPaths may not target /opt, /opt/modules, /proc, /sys or /dev"
 	MaskPaths []string `json:"maskPaths,omitempty"`
 
 	// +optional
 	Access *ModuleAccess `json:"access,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="[has(self.image), has(self.host), has(self.pvc)].filter(x, x).size() == 1",message="exactly one of image, host or pvc must be set"
 type ModuleSource struct {
-	// +optional
-	Image *ImageSource `json:"image,omitempty"`
-	// +optional
-	Host *HostSource `json:"host,omitempty"`
-	// +optional
-	PVC *PVCSource `json:"pvc,omitempty"`
+	Image ImageSource `json:"image"`
 }
 
 type ImageSource struct {
 	// +kubebuilder:validation:MaxLength=512
-	// +kubebuilder:validation:Pattern=`^[^;:\s]+(:[0-9]+)?(/[^;:\s]+)*@sha256:[a-f0-9]{64}$`
+	// +kubebuilder:validation:Pattern=`^[^;:\s]+(:[0-9]+)?(/[^;:\s]+)+@sha256:[a-f0-9]{64}$`
+	// +kubebuilder:validation:XValidation:rule="!self.split('@')[0].split('/').exists(s, s == '' || s == '.' || s == '..')",message="image reference must not contain empty, '.' or '..' path segments"
 	Reference string `json:"reference"`
 }
 
-type HostSource struct {
-	Discover HostDiscover `json:"discover"`
-	// PreferHost lists dependency sonames placed in lib/ (prepended to
-	// LD_LIBRARY_PATH) instead of deps/, for when the image's copy is known
-	// to be incompatible.
-	// +optional
-	// +kubebuilder:validation:MaxItems=16
-	// +kubebuilder:validation:items:MaxLength=128
-	// +kubebuilder:validation:items:Pattern=`^lib[A-Za-z0-9_.+-]+\.so(\.[0-9]+)*$`
-	PreferHost []string `json:"preferHost,omitempty"`
-}
-
-type HostDiscover struct {
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=32
-	// +kubebuilder:validation:items:MaxLength=128
-	// +kubebuilder:validation:items:Pattern=`^lib[A-Za-z0-9_.+-]+\.so(\.[0-9]+)*$`
-	Roots []string `json:"roots"`
-}
-
-type PVCSource struct {
-	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
-	ClaimName string `json:"claimName"`
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=256
-	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._+-][A-Za-z0-9._/+-]*$`
-	// +kubebuilder:validation:XValidation:rule="!self.split('/').exists(s, s == '..')",message="subPath must not contain '..' segments"
-	SubPath string `json:"subPath"`
-}
-
 type ModuleEnv struct {
-	// PrependPath maps LD_LIBRARY_PATH to paths relative to the mount path.
+	// PrependPath maps LD_LIBRARY_PATH and PATH to paths relative to the mount path.
 	// +optional
-	// +kubebuilder:validation:MaxProperties=1
-	// +kubebuilder:validation:XValidation:rule="self.all(k, k == 'LD_LIBRARY_PATH')",message="only LD_LIBRARY_PATH may be prepended"
-	// +kubebuilder:validation:XValidation:rule="self.all(k, self[k].all(p, !p.split('/').exists(s, s == '..')))",message="prependPath entries must not contain '..' segments"
+	// +kubebuilder:validation:MaxProperties=2
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k in ['LD_LIBRARY_PATH', 'PATH'])",message="only LD_LIBRARY_PATH and PATH may be prepended"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, self[k].all(p, !p.split('/').exists(s, s == '.' || s == '..')))",message="prependPath entries must not contain '.' or '..' segments"
 	PrependPath map[string]PathList `json:"prependPath,omitempty"`
 
 	// +optional
 	// +kubebuilder:validation:MaxProperties=32
 	// +kubebuilder:validation:XValidation:rule="self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9_]*[A-Za-z0-9]$'))",message="env.set names must match ^[A-Za-z][A-Za-z0-9_]*[A-Za-z0-9]$ and be at most 63 characters"
-	// +kubebuilder:validation:XValidation:rule="self.all(k, !(k in ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT', 'PATH']))",message="env.set may not set LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT or PATH"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !k.startsWith('LD_') && !k.startsWith('KUBERNETES_') && !(k in ['PATH', 'GLIBC_TUNABLES', 'ISAMBARD_MODULES', 'HOME', 'USER', 'PWD', 'TMPDIR', 'HOSTNAME', 'SHLVL', 'TERM']))",message="env.set may not set LD_*, KUBERNETES_*, PATH, GLIBC_TUNABLES, ISAMBARD_MODULES, HOME, USER, PWD, TMPDIR, HOSTNAME, SHLVL or TERM"
+	// +kubebuilder:validation:XValidation:rule="self.all(k, self[k].size() <= 4096)",message="env.set values must be at most 4096 characters"
 	Set map[string]string `json:"set,omitempty"`
 }
 

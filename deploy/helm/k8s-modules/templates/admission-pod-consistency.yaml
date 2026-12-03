@@ -2,7 +2,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: pod-consistency.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   paramKind: {apiVersion: modules.isambard.ac.uk/v1alpha1, kind: Module}
@@ -15,6 +15,17 @@ spec:
     expression: >-
       has(object.metadata.annotations) && object.metadata.annotations.exists(k,
         k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/'))
+  - name: references-module
+    expression: >-
+      ('modules.isambard.ac.uk/load' in object.metadata.annotations && (
+        params.metadata.name in object.metadata.annotations['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != '') ||
+        (has(params.metadata.labels) && 'modules.isambard.ac.uk/default' in params.metadata.labels &&
+         params.metadata.labels['modules.isambard.ac.uk/default'] == 'true' &&
+         params.spec.family in object.metadata.annotations['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != ''))
+      )) ||
+      object.metadata.annotations.exists(k,
+        k.startsWith('resolved.modules.isambard.ac.uk/') &&
+        object.metadata.annotations[k].startsWith(params.metadata.name + ';'))
   variables:
   - name: anns
     expression: "object.metadata.annotations"
@@ -29,7 +40,7 @@ spec:
   - name: references
     expression: >-
       variables.isRequested ||
-      (variables.familyKey in variables.anns && variables.anns[variables.familyKey].startsWith(params.metadata.name + ';'))
+      variables.anns.exists(k, k.startsWith('resolved.modules.isambard.ac.uk/') && variables.anns[k].startsWith(params.metadata.name + ';'))
   - name: isResolved
     expression: "has(params.status) && has(params.status.resolved)"
   - name: nsAllowed
@@ -37,6 +48,10 @@ spec:
       !has(params.spec.access) || !has(params.spec.access.matchLabels) ||
       params.spec.access.matchLabels.all(k, has(namespaceObject.metadata.labels) &&
         k in namespaceObject.metadata.labels && namespaceObject.metadata.labels[k] == params.spec.access.matchLabels[k])
+  - name: misfiledKeys
+    expression: >-
+      variables.anns.filter(k, k.startsWith('resolved.modules.isambard.ac.uk/') && k != variables.familyKey &&
+        variables.anns[k].startsWith(params.metadata.name + ';'))
   - name: mismatched
     expression: >-
       variables.references && variables.isResolved ?
@@ -49,6 +64,9 @@ spec:
         params.status.conditions.filter(c, c.type == 'Resolved')[0].message : 'the module controller has not processed it yet')
   - expression: "!variables.references || variables.nsAllowed"
     messageExpression: "'module \"' + params.metadata.name + '\" is not permitted in namespace \"' + namespaceObject.metadata.name + '\"'"
+  - expression: "variables.misfiledKeys.size() == 0"
+    messageExpression: >-
+      'annotation ' + variables.misfiledKeys[0] + ' must name a module of its key\'s family (expected ' + variables.familyKey + ')'
   - expression: "variables.mismatched.size() == 0"
     messageExpression: >-
       'module "' + params.metadata.name + '" requires ' + variables.mismatched[0] + '=' +
@@ -59,7 +77,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: pod-consistency.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   policyName: pod-consistency.modules.isambard.ac.uk
   validationActions: [Deny]

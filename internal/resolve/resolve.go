@@ -40,11 +40,9 @@ func Resolve(name string, catalogue map[string]*v1.Module) (*v1.Resolved, error)
 	for _, n := range members {
 		m := catalogue[n]
 		out.Annotations[ResolvedAnnotationKey(m.Spec.Family)] = AnnotationValue(m, w.rank[n])
-		if img := m.Spec.Source.Image; img != nil {
-			vn := VolumeName(n)
-			out.Volumes = append(out.Volumes, v1.ResolvedVolume{Name: vn, Reference: img.Reference})
-			out.Mounts = append(out.Mounts, v1.ResolvedMount{Name: vn, MountPath: MountPath(m)})
-		}
+		vn := VolumeName(n)
+		out.Volumes = append(out.Volumes, v1.ResolvedVolume{Name: vn, Reference: m.Spec.Source.Image.Reference})
+		out.Mounts = append(out.Mounts, v1.ResolvedMount{Name: vn, MountPath: MountPath(m)})
 	}
 	for _, e := range env {
 		out.Annotations[EnvAnnotationKey(e.Name)] = e.Value

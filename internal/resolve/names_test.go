@@ -22,15 +22,7 @@ func mod(family, version string, src v1.ModuleSource, mutate ...func(*v1.Module)
 }
 
 func image() v1.ModuleSource {
-	return v1.ModuleSource{Image: &v1.ImageSource{Reference: "registry.isambard/modules/x@sha256:" + strings.Repeat("a", 64)}}
-}
-
-func host() v1.ModuleSource {
-	return v1.ModuleSource{Host: &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{"libfabric.so.1"}}}}
-}
-
-func pvc() v1.ModuleSource {
-	return v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "spack-apps", SubPath: "nccl/2.29.2"}}
+	return v1.ModuleSource{Image: v1.ImageSource{Reference: "registry.isambard/modules/x@sha256:" + strings.Repeat("a", 64)}}
 }
 
 func withLib(paths ...string) func(*v1.Module) {
@@ -38,7 +30,22 @@ func withLib(paths ...string) func(*v1.Module) {
 		if m.Spec.Env == nil {
 			m.Spec.Env = &v1.ModuleEnv{}
 		}
-		m.Spec.Env.PrependPath = map[string]v1.PathList{v1.EnvLDLibraryPath: paths}
+		if m.Spec.Env.PrependPath == nil {
+			m.Spec.Env.PrependPath = map[string]v1.PathList{}
+		}
+		m.Spec.Env.PrependPath[v1.EnvLDLibraryPath] = paths
+	}
+}
+
+func withBin(paths ...string) func(*v1.Module) {
+	return func(m *v1.Module) {
+		if m.Spec.Env == nil {
+			m.Spec.Env = &v1.ModuleEnv{}
+		}
+		if m.Spec.Env.PrependPath == nil {
+			m.Spec.Env.PrependPath = map[string]v1.PathList{}
+		}
+		m.Spec.Env.PrependPath[v1.EnvPath] = paths
 	}
 }
 
@@ -91,17 +98,17 @@ func TestAnnotationValue(t *testing.T) {
 		want string
 	}{
 		{"image with lib", mod("nccl", "2.29.2", image(), withLib("lib")), 10,
-			"nccl-2.29.2;rank=10;src=image;mount=/opt/modules/nccl/2.29.2;lib=/opt/modules/nccl/2.29.2/lib"},
+			"nccl-2.29.2;rank=10;mount=/opt/modules/nccl/2.29.2;lib=/opt/modules/nccl/2.29.2/lib"},
 		{"image without lib", mod("tools", "1", image()), 20,
-			"tools-1;rank=20;src=image;mount=/opt/modules/tools/1"},
+			"tools-1;rank=20;mount=/opt/modules/tools/1"},
 		{"image two libs in spec order", mod("x", "1", image(), withLib("lib64", "lib")), 10,
-			"x-1;rank=10;src=image;mount=/opt/modules/x/1;lib=/opt/modules/x/1/lib64:/opt/modules/x/1/lib"},
-		{"host ignores prependPath", mod("libfabric", "host", host(), withLib("other")), 10,
-			"libfabric-host;rank=10;src=host;mount=/opt/modules/libfabric/host;lib=/opt/modules/libfabric/host/lib"},
-		{"pvc", mod("nccl", "2.29.2", pvc(), withLib("lib")), 10,
-			"nccl-2.29.2;rank=10;src=pvc:spack-apps/nccl/2.29.2;mount=/opt/modules/nccl/2.29.2;lib=/opt/modules/nccl/2.29.2/lib"},
+			"x-1;rank=10;mount=/opt/modules/x/1;lib=/opt/modules/x/1/lib64:/opt/modules/x/1/lib"},
+		{"image with path", mod("tools", "1", image(), withBin("bin")), 10,
+			"tools-1;rank=10;mount=/opt/modules/tools/1;bin=/opt/modules/tools/1/bin"},
+		{"image with lib and path", mod("tests", "1", image(), withLib("lib"), withBin("bin", "sbin")), 10,
+			"tests-1;rank=10;mount=/opt/modules/tests/1;lib=/opt/modules/tests/1/lib;bin=/opt/modules/tests/1/bin:/opt/modules/tests/1/sbin"},
 		{"mask", mod("x", "1", image(), func(m *v1.Module) { m.Spec.MaskPaths = []string{"/usr/lib/a", "/usr/lib/b"} }), 10,
-			"x-1;rank=10;src=image;mount=/opt/modules/x/1;mask=/usr/lib/a:/usr/lib/b"},
+			"x-1;rank=10;mount=/opt/modules/x/1;mask=/usr/lib/a:/usr/lib/b"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

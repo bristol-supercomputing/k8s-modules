@@ -58,7 +58,7 @@ func module(t *testing.T, c client.Client, family, version, image string, deps .
 	m := &v1.Module{
 		ObjectMeta: metav1.ObjectMeta{Name: family + "-" + version},
 		Spec: v1.ModuleSpec{Family: family, Version: version, DependsOn: deps,
-			Source: v1.ModuleSource{Image: &v1.ImageSource{Reference: image}},
+			Source: v1.ModuleSource{Image: v1.ImageSource{Reference: image}},
 			Env:    &v1.ModuleEnv{PrependPath: map[string]v1.PathList{v1.EnvLDLibraryPath: {"lib"}}}},
 	}
 	_ = c.Delete(ctx, m)

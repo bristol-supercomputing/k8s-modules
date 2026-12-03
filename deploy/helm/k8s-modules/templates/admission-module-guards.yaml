@@ -2,7 +2,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: module-guards.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -16,18 +16,20 @@ spec:
     expression: |-
       {{ toJson .Values.envPrefixAllowlist }}
   validations:
-  - expression: "!has(object.spec.source.image) || variables.registries.exists(p, object.spec.source.image.reference.startsWith(p))"
+  - expression: "variables.registries.exists(p, object.spec.source.image.reference.startsWith(p.endsWith('/') ? p : p + '/'))"
     messageExpression: "'image ' + object.spec.source.image.reference + ' is not in an allowed registry (' + variables.registries.join(', ') + ')'"
-  - expression: "!has(object.spec.env) || !has(object.spec.env.set) || object.spec.env.set.all(k, variables.envPrefixes.exists(p, k.startsWith(p)))"
+  - expression: "variables.envPrefixes.size() == 0 || !has(object.spec.env) || !has(object.spec.env.set) || object.spec.env.set.all(k, variables.envPrefixes.exists(p, k.startsWith(p)))"
     messageExpression: >-
       'env.set name ' + object.spec.env.set.filter(k, !variables.envPrefixes.exists(p, k.startsWith(p)))[0] +
       ' must start with one of ' + variables.envPrefixes.join(', ')
+  - expression: "!has(object.metadata.labels) || !('modules.isambard.ac.uk/family' in object.metadata.labels) || object.metadata.labels['modules.isambard.ac.uk/family'] == object.spec.family"
+    message: "modules.isambard.ac.uk/family label must equal spec.family"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: module-guards.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   policyName: module-guards.modules.isambard.ac.uk
   validationActions: [Deny]

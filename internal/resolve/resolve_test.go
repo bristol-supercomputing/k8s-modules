@@ -42,7 +42,7 @@ func TestResolveSingle(t *testing.T) {
 		Mounts:  []v1.ResolvedMount{{Name: VolumeName("nccl-2.29.2"), MountPath: "/opt/modules/nccl/2.29.2"}},
 		Env:     []v1.ResolvedEnvVar{{Name: "NCCL_NET", Value: "AWS Libfabric"}},
 		Annotations: map[string]string{
-			"resolved.modules.isambard.ac.uk/nccl": "nccl-2.29.2;rank=10;src=image;mount=/opt/modules/nccl/2.29.2;lib=/opt/modules/nccl/2.29.2/lib",
+			"resolved.modules.isambard.ac.uk/nccl": "nccl-2.29.2;rank=10;mount=/opt/modules/nccl/2.29.2;lib=/opt/modules/nccl/2.29.2/lib",
 			"env.modules.isambard.ac.uk/NCCL_NET":  "AWS Libfabric",
 		},
 	}
@@ -53,16 +53,16 @@ func TestResolveSingle(t *testing.T) {
 
 func TestResolveChainAndRanks(t *testing.T) {
 	c := cat(
-		mod("aws-ofi-nccl", "1.18.0", image(), deps("nccl-2.29.2", "libfabric-host")),
+		mod("aws-ofi-nccl", "1.18.0", image(), deps("nccl-2.29.2", "libfabric-1.22")),
 		mod("nccl", "2.29.2", image()),
-		mod("libfabric", "host", host()),
+		mod("libfabric", "1.22", image()),
 		mod("app", "1", image(), deps("aws-ofi-nccl-1.18.0")),
 	)
 	got, err := Resolve("app-1", c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantMods := []string{"libfabric-host", "nccl-2.29.2", "aws-ofi-nccl-1.18.0", "app-1"}
+	wantMods := []string{"libfabric-1.22", "nccl-2.29.2", "aws-ofi-nccl-1.18.0", "app-1"}
 	if !reflect.DeepEqual(got.Modules, wantMods) {
 		t.Errorf("modules = %v, want %v", got.Modules, wantMods)
 	}
@@ -72,9 +72,8 @@ func TestResolveChainAndRanks(t *testing.T) {
 			t.Errorf("%s annotation %q lacks %s", fam, v, r)
 		}
 	}
-	// Host modules get no image volume.
-	if len(got.Volumes) != 3 || len(got.Mounts) != 3 {
-		t.Errorf("volumes=%v mounts=%v, want 3 each", got.Volumes, got.Mounts)
+	if len(got.Volumes) != 4 || len(got.Mounts) != 4 {
+		t.Errorf("volumes=%v mounts=%v, want 4 each", got.Volumes, got.Mounts)
 	}
 }
 

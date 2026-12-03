@@ -15,47 +15,46 @@ func TestCRDValidation(t *testing.T) {
 		want   string // "" means the create must succeed
 	}{
 		{"valid image", func(m *v1.Module) {}, ""},
-		{"valid host", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{Host: &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{"libfabric.so.1", "libcxi.so"}}}}
-		}, ""},
-		{"valid pvc", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "spack-apps", SubPath: "nccl/2.29.2"}}
-		}, ""},
 		{"name mismatch", func(m *v1.Module) { m.Name = m.Name + "x" }, "metadata.name must be <spec.family>-<spec.version>"},
+		{"mismatched family label", func(m *v1.Module) { m.Labels[v1.LabelFamily] = "wrong" }, "modules.isambard.ac.uk/family label must equal spec.family"},
 		{"tag not digest", func(m *v1.Module) { m.Spec.Source.Image.Reference = testRegistry + "x:latest" }, "spec.source.image.reference"},
 		{"uppercase digest", func(m *v1.Module) {
 			m.Spec.Source.Image.Reference = testRegistry + "x@sha256:" + strings.Repeat("A", 64)
 		}, "spec.source.image.reference"},
-		{"two sources", func(m *v1.Module) {
-			m.Spec.Source.Host = &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{"libx.so"}}}
-		}, "exactly one of image, host or pvc"},
-		{"no source", func(m *v1.Module) { m.Spec.Source = v1.ModuleSource{} }, "exactly one of image, host or pvc"},
-		{"empty roots", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{Host: &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{}}}}
-		}, "spec.source.host.discover.roots"},
-		{"root with slash", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{Host: &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{"/usr/lib/libx.so"}}}}
-		}, "spec.source.host.discover.roots"},
-		{"pvc absolute subPath", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "c", SubPath: "/abs"}}
-		}, "spec.source.pvc.subPath"},
-		{"pvc dotdot subPath", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "c", SubPath: "a/../b"}}
-		}, "'..' segments"},
-		{"pvc bad claim", func(m *v1.Module) {
-			m.Spec.Source = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "Bad_Claim", SubPath: "a"}}
-		}, "spec.source.pvc.claimName"},
-		{"prependPath key PATH", func(m *v1.Module) {
-			m.Spec.Env = &v1.ModuleEnv{PrependPath: map[string]v1.PathList{"PATH": {"bin"}}}
-		}, "only LD_LIBRARY_PATH may be prepended"},
+		{"image reference dotdot", func(m *v1.Module) {
+			m.Spec.Source.Image.Reference = testRegistry + "../evil/x" + digest()
+		}, "must not contain empty, '.' or '..' path segments"},
+		{"uppercase version", func(m *v1.Module) {
+			m.Spec.Version = "1.0A"
+			m.Name = m.Spec.Family + "-" + m.Spec.Version
+		}, "spec.version"},
+		{"underscore version", func(m *v1.Module) {
+			m.Spec.Version = "1.0_rc"
+			m.Name = m.Spec.Family + "-" + m.Spec.Version
+		}, "spec.version"},
+		{"prependPath PATH", func(m *v1.Module) {
+			m.Spec.Env = &v1.ModuleEnv{PrependPath: map[string]v1.PathList{"PATH": {"bin"}, "LD_LIBRARY_PATH": {"lib"}}}
+		}, ""},
+		{"prependPath invalid key PYTHONPATH", func(m *v1.Module) {
+			m.Spec.Env = &v1.ModuleEnv{PrependPath: map[string]v1.PathList{"PYTHONPATH": {"lib"}}}
+		}, "only LD_LIBRARY_PATH and PATH may be prepended"},
 		{"prependPath absolute", func(m *v1.Module) { withLib("/lib")(m) }, "spec.env.prependPath"},
 		{"prependPath dotdot", func(m *v1.Module) { withLib("lib/../..")(m) }, "'..' segments"},
 		{"prependPath colon", func(m *v1.Module) { withLib("lib:evil")(m) }, "spec.env.prependPath"},
-		{"env LD_PRELOAD", func(m *v1.Module) { withEnv("LD_PRELOAD", "x")(m) }, "may not set LD_PRELOAD"},
-		{"env PATH", func(m *v1.Module) { withEnv("PATH", "x")(m) }, "may not set LD_PRELOAD"},
+		{"env LD_PRELOAD", func(m *v1.Module) { withEnv("LD_PRELOAD", "x")(m) }, "may not set LD_*"},
+		{"env LD_DEBUG", func(m *v1.Module) { withEnv("LD_DEBUG", "libs")(m) }, "may not set LD_*"},
+		{"env KUBERNETES_PORT", func(m *v1.Module) { withEnv("KUBERNETES_PORT", "1")(m) }, "may not set LD_*"},
+		{"env HOME", func(m *v1.Module) { withEnv("HOME", "/tmp")(m) }, "may not set LD_*"},
+		{"env GLIBC_TUNABLES", func(m *v1.Module) { withEnv("GLIBC_TUNABLES", "x")(m) }, "may not set LD_*"},
+		{"env ISAMBARD_MODULES", func(m *v1.Module) { withEnv("ISAMBARD_MODULES", "x")(m) }, "may not set LD_*"},
+		{"env PATH", func(m *v1.Module) { withEnv("PATH", "x")(m) }, "may not set LD_*"},
 		{"env bad name", func(m *v1.Module) { withEnv("1NCCL", "x")(m) }, "env.set names must match"},
 		{"self dependency", func(m *v1.Module) { m.Spec.DependsOn = []string{m.Name} }, "cannot depend on itself"},
 		{"relative maskPath", func(m *v1.Module) { m.Spec.MaskPaths = []string{"usr/lib"} }, "spec.maskPaths"},
+		{"maskPath root", func(m *v1.Module) { m.Spec.MaskPaths = []string{"/"} }, "spec.maskPaths"},
+		{"maskPath dotdot", func(m *v1.Module) { m.Spec.MaskPaths = []string{"/opt/../etc"} }, "'.' or '..' segments"},
+		{"maskPath /opt/modules", func(m *v1.Module) { m.Spec.MaskPaths = []string{"/opt/modules/x"} }, "may not target /opt, /opt/modules, /proc, /sys or /dev"},
+		{"maskPath /proc", func(m *v1.Module) { m.Spec.MaskPaths = []string{"/proc/acpi"} }, "may not target /opt, /opt/modules, /proc, /sys or /dev"},
 		{"uppercase family", func(m *v1.Module) { m.Spec.Family = "NCCL"; m.Name = "NCCL-1.0" }, "spec.family"},
 		{"version too long", func(m *v1.Module) {
 			m.Spec.Version = strings.Repeat("1", 21)
