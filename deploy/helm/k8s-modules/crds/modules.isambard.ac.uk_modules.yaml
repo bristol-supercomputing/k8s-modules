@@ -82,16 +82,16 @@ spec:
                         type: string
                       maxItems: 16
                       type: array
-                    description: PrependPath maps LD_LIBRARY_PATH to paths relative
-                      to the mount path.
-                    maxProperties: 1
+                    description: PrependPath maps LD_LIBRARY_PATH and PATH to paths
+                      relative to the mount path.
+                    maxProperties: 2
                     type: object
                     x-kubernetes-validations:
-                    - message: only LD_LIBRARY_PATH may be prepended
-                      rule: self.all(k, k == 'LD_LIBRARY_PATH')
-                    - message: prependPath entries must not contain '..' segments
+                    - message: only LD_LIBRARY_PATH and PATH may be prepended
+                      rule: self.all(k, k in ['LD_LIBRARY_PATH', 'PATH'])
+                    - message: prependPath entries must not contain '.' or '..' segments
                       rule: self.all(k, self[k].all(p, !p.split('/').exists(s, s ==
-                        '..')))
+                        '.' || s == '..')))
                   set:
                     additionalProperties:
                       type: string
@@ -101,90 +101,59 @@ spec:
                     - message: env.set names must match ^[A-Za-z][A-Za-z0-9_]*[A-Za-z0-9]$
                         and be at most 63 characters
                       rule: self.all(k, k.size() <= 63 && k.matches('^[A-Za-z][A-Za-z0-9_]*[A-Za-z0-9]$'))
-                    - message: env.set may not set LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT
-                        or PATH
-                      rule: self.all(k, !(k in ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT',
-                        'PATH']))
+                    - message: env.set may not set LD_*, KUBERNETES_*, PATH, GLIBC_TUNABLES,
+                        ISAMBARD_MODULES, HOME, USER, PWD, TMPDIR, HOSTNAME, SHLVL
+                        or TERM
+                      rule: self.all(k, !k.startsWith('LD_') && !k.startsWith('KUBERNETES_')
+                        && !(k in ['PATH', 'GLIBC_TUNABLES', 'ISAMBARD_MODULES', 'HOME',
+                        'USER', 'PWD', 'TMPDIR', 'HOSTNAME', 'SHLVL', 'TERM']))
+                    - message: env.set values must be at most 4096 characters
+                      rule: self.all(k, self[k].size() <= 4096)
                 type: object
               family:
                 maxLength: 40
                 pattern: ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$
                 type: string
               maskPaths:
-                description: MaskPaths are absolute container paths, applied in phase
-                  3.
+                description: MaskPaths are absolute container directory paths hidden
+                  under an empty read-only tmpfs.
                 items:
                   maxLength: 256
-                  pattern: ^/[A-Za-z0-9._/+-]*$
+                  pattern: ^/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$
                   type: string
                 maxItems: 32
                 type: array
+                x-kubernetes-list-type: set
+                x-kubernetes-validations:
+                - message: maskPaths entries must not contain '.' or '..' segments
+                  rule: self.all(p, !p.split('/').exists(s, s == '.' || s == '..'))
+                - message: maskPaths may not target /opt, /opt/modules, /proc, /sys
+                    or /dev
+                  rule: self.all(p, p != '/opt' && p != '/opt/modules' && !p.startsWith('/opt/modules/')
+                    && p != '/proc' && !p.startsWith('/proc/') && p != '/sys' && !p.startsWith('/sys/')
+                    && p != '/dev' && !p.startsWith('/dev/'))
               source:
                 properties:
-                  host:
-                    properties:
-                      discover:
-                        properties:
-                          roots:
-                            items:
-                              maxLength: 128
-                              pattern: ^lib[A-Za-z0-9_.+-]+\.so(\.[0-9]+)*$
-                              type: string
-                            maxItems: 32
-                            minItems: 1
-                            type: array
-                        required:
-                        - roots
-                        type: object
-                      preferHost:
-                        description: |-
-                          PreferHost lists dependency sonames placed in lib/ (prepended to
-                          LD_LIBRARY_PATH) instead of deps/, for when the image's copy is known
-                          to be incompatible.
-                        items:
-                          maxLength: 128
-                          pattern: ^lib[A-Za-z0-9_.+-]+\.so(\.[0-9]+)*$
-                          type: string
-                        maxItems: 16
-                        type: array
-                    required:
-                    - discover
-                    type: object
                   image:
                     properties:
                       reference:
                         maxLength: 512
-                        pattern: ^[^;:\s]+(:[0-9]+)?(/[^;:\s]+)*@sha256:[a-f0-9]{64}$
+                        pattern: ^[^;:\s]+(:[0-9]+)?(/[^;:\s]+)+@sha256:[a-f0-9]{64}$
                         type: string
+                        x-kubernetes-validations:
+                        - message: image reference must not contain empty, '.' or
+                            '..' path segments
+                          rule: '!self.split(''@'')[0].split(''/'').exists(s, s ==
+                            '''' || s == ''.'' || s == ''..'')'
                     required:
                     - reference
                     type: object
-                  pvc:
-                    properties:
-                      claimName:
-                        maxLength: 253
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                        type: string
-                      subPath:
-                        maxLength: 256
-                        minLength: 1
-                        pattern: ^[A-Za-z0-9._+-][A-Za-z0-9._/+-]*$
-                        type: string
-                        x-kubernetes-validations:
-                        - message: subPath must not contain '..' segments
-                          rule: '!self.split(''/'').exists(s, s == ''..'')'
-                    required:
-                    - claimName
-                    - subPath
-                    type: object
+                required:
+                - image
                 type: object
-                x-kubernetes-validations:
-                - message: exactly one of image, host or pvc must be set
-                  rule: '[has(self.image), has(self.host), has(self.pvc)].filter(x,
-                    x).size() == 1'
               version:
                 maxLength: 20
-                pattern: ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
             required:
             - family

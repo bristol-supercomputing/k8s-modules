@@ -1,0 +1,81 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: ephemeral-modules.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    {{- include "k8s-modules.podPolicyNamespaces" . | nindent 4 }}
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [UPDATE], resources: [pods/ephemeralcontainers]}
+  matchConditions:
+  - name: has-resolved-modules
+    expression: >-
+      has(oldObject.metadata.annotations) &&
+      oldObject.metadata.annotations.exists(k, k.startsWith('resolved.modules.isambard.ac.uk/'))
+  - name: has-ephemeral-containers
+    expression: "has(object.spec.ephemeralContainers) && object.spec.ephemeralContainers.size() > 0"
+  variables:
+  - name: oldAnns
+    expression: "oldObject.metadata.annotations"
+  - name: selectedContainers
+    expression: >-
+      'modules.isambard.ac.uk/containers' in variables.oldAnns ?
+        variables.oldAnns['modules.isambard.ac.uk/containers'].split(',').map(s, s.trim()).filter(s, s != '') :
+        ('modules.isambard.ac.uk/load-containers' in variables.oldAnns ?
+          variables.oldAnns['modules.isambard.ac.uk/load-containers'].split(',').map(s, s.trim()).filter(s, s != '') :
+          oldObject.spec.containers.map(c, c.name))
+  - name: oldEphemeralNames
+    expression: "has(oldObject.spec.ephemeralContainers) ? oldObject.spec.ephemeralContainers.map(ec, ec.name) : []"
+  - name: eligibleEphemerals
+    expression: >-
+      object.spec.ephemeralContainers.filter(ec,
+        !(ec.name in variables.oldEphemeralNames) &&
+        (!has(ec.targetContainerName) || ec.targetContainerName == '' || ec.targetContainerName in variables.selectedContainers))
+  - name: resolvedPaths
+    # 32 == len('resolved.modules.isambard.ac.uk/')
+    expression: >-
+      variables.oldAnns.filter(k,
+        k.startsWith('resolved.modules.isambard.ac.uk/') &&
+        variables.oldAnns[k].startsWith(k.substring(32) + '-'))
+      .map(k, '/opt/modules/' + k.substring(32) + '/' + variables.oldAnns[k].split(';')[0].substring(k.substring(32).size() + 1))
+  - name: imageVolNames
+    expression: "(has(oldObject.spec.volumes) ? oldObject.spec.volumes : []).filter(v, has(v.image)).map(v, v.name)"
+  - name: refContainers
+    expression: "oldObject.spec.containers.filter(c, c.name in variables.selectedContainers)"
+  - name: moduleMounts
+    expression: >-
+      variables.refContainers.size() == 0 || !has(variables.refContainers[0].volumeMounts) ? [] :
+      variables.refContainers[0].volumeMounts.filter(m,
+        m.name in variables.imageVolNames && m.mountPath in variables.resolvedPaths)
+  - name: envKeys
+    expression: "variables.oldAnns.filter(k, k.startsWith('env.modules.isambard.ac.uk/'))"
+  reinvocationPolicy: IfNeeded
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      # 27 == len('env.modules.isambard.ac.uk/')
+      expression: >-
+        variables.eligibleEphemerals.size() == 0 || (variables.moduleMounts.size() == 0 && variables.envKeys.size() == 0) ? Object{} :
+        Object{
+          spec: Object.spec{
+            ephemeralContainers: variables.eligibleEphemerals.map(ec, Object.spec.ephemeralContainers{
+              name: ec.name,
+              volumeMounts: variables.moduleMounts
+                .filter(m, !has(ec.volumeMounts) || !ec.volumeMounts.exists(em, em.mountPath == m.mountPath))
+                .map(m, Object.spec.ephemeralContainers.volumeMounts{name: m.name, mountPath: m.mountPath, readOnly: true}),
+              env: variables.envKeys
+                .filter(k, !has(ec.env) || !ec.env.exists(ce, ce.name == k.substring(27)))
+                .map(k, Object.spec.ephemeralContainers.env{name: k.substring(27), value: variables.oldAnns[k]})
+            })
+          }
+        }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: ephemeral-modules.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  policyName: ephemeral-modules.modules.isambard.ac.uk

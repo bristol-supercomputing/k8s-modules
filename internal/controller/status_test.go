@@ -22,7 +22,6 @@ func TestSetStatus(t *testing.T) {
 		{"cycle", resolve.ErrDependencyCycle{Path: []string{"a", "a"}}, metav1.ConditionFalse, metav1.ConditionUnknown, "DependencyCycle", "NotEvaluated"},
 		{"family", resolve.ErrFamilyConflict{Family: "f", Modules: []string{"f-1", "f-2"}}, metav1.ConditionFalse, metav1.ConditionFalse, "Conflict", "FamilyConflict"},
 		{"env", resolve.ErrEnvConflict{Name: "N", Modules: []string{"a", "b"}, Values: []string{"1", "2"}}, metav1.ConditionFalse, metav1.ConditionFalse, "Conflict", "EnvConflict"},
-		{"pvc", ErrPVCInvalid{Module: "a", Namespace: "ns", Claim: "c", Problem: "does not exist"}, metav1.ConditionFalse, metav1.ConditionUnknown, "PVCInvalid", "NotEvaluated"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

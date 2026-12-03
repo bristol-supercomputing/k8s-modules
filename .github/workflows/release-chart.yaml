@@ -34,11 +34,16 @@ permissions:
 
 jobs:
   lint:
-    name: Lint and template
+    name: Lint, template and envtest
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
 
       - name: Set up Helm
         uses: azure/setup-helm@v5
@@ -50,12 +55,14 @@ jobs:
       - name: Template (defaults)
         run: helm template k8s-modules "$CHART_DIR" --namespace module-system > /dev/null
 
-      - name: Template (PVC modules, pull secrets, split namespaces)
+      - name: Template (custom namespace, pull secrets, nodeSelector)
         run: |
-          helm template k8s-modules "$CHART_DIR" --namespace kube-system \
-            --set modulesNamespace=module-system \
-            --set 'nri.pvcs={spack-apps,other-claim}' \
-            --set 'imagePullSecrets[0].name=ghcr' > /dev/null
+          helm template k8s-modules "$CHART_DIR" --namespace custom-ns \
+            --set 'imagePullSecrets[0].name=ghcr' \
+            --set 'nri.nodeSelector.disk=ssd' > /dev/null
+
+      - name: envtest
+        run: make test-envtest
 
   # Same-repo PRs publish a prerelease chart, <version>-pr.<number>, the chart
   # counterpart of build.yaml's pr-<number> image tags, so a PR can be

@@ -40,6 +40,9 @@ on:
 env:
   REGISTRY: ghcr.io
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -57,13 +60,11 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@v5
 
-      - name: Generated code is up to date
-        run: |
-          make generate manifests
-          git diff --exit-code -- api deploy/helm/k8s-modules/crds
-
-      - name: Build and vet
+      - name: Build, generate and vet
         run: make build
+
+      - name: Generated code and formatting are up to date
+        run: git diff --exit-code
 
       - name: Unit tests
         run: make test

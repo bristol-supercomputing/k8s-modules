@@ -31,7 +31,7 @@ func imageModule(family, version string, opts ...func(*v1.Module)) *v1.Module {
 	m := &v1.Module{
 		ObjectMeta: metav1.ObjectMeta{Name: family + "-" + version, Labels: map[string]string{v1.LabelFamily: family}},
 		Spec: v1.ModuleSpec{Family: family, Version: version,
-			Source: v1.ModuleSource{Image: &v1.ImageSource{Reference: testRegistry + family + digest()}}},
+			Source: v1.ModuleSource{Image: v1.ImageSource{Reference: testRegistry + family + digest()}}},
 	}
 	for _, o := range opts {
 		o(m)

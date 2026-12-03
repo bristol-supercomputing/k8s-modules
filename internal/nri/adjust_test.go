@@ -1,9 +1,8 @@
 package nri
 
 import (
-	"errors"
-	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -11,47 +10,62 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1 "github.com/isambard-sc/k8s-modules/api/v1alpha1"
-	"github.com/isambard-sc/k8s-modules/internal/discovery"
 	"github.com/isambard-sc/k8s-modules/internal/resolve"
 )
 
-type fakeCatalogue map[string]*v1.Module
-
-func (c fakeCatalogue) Module(n string) (*v1.Module, bool) { m, ok := c[n]; return m, ok }
-
-type fakeHosts map[string]discovery.Result
-
-func (h fakeHosts) HostModule(n string) (discovery.Result, bool) { r, ok := h[n]; return r, ok }
-
-type fakePVCs map[string]string
-
-func (p fakePVCs) HostPath(c, sub string) (string, error) {
-	if hp, ok := p[c]; ok {
-		return path.Join(hp, sub), nil
+func mod(family, version string, opts ...func(*v1.Module)) *v1.Module {
+	m := &v1.Module{
+		ObjectMeta: metav1.ObjectMeta{Name: family + "-" + version},
+		Spec: v1.ModuleSpec{
+			Family:  family,
+			Version: version,
+			Source:  v1.ModuleSource{Image: v1.ImageSource{Reference: "r/x@sha256:" + strings.Repeat("a", 64)}},
+		},
 	}
-	return "", errors.New("pvc claim " + c + " is not mounted by module-nri; add it to nri.pvcs")
+	for _, o := range opts {
+		o(m)
+	}
+	return m
 }
 
-func mod(family, version string, src v1.ModuleSource, deps ...string) *v1.Module {
-	return &v1.Module{ObjectMeta: metav1.ObjectMeta{Name: family + "-" + version},
-		Spec: v1.ModuleSpec{Family: family, Version: version, Source: src, DependsOn: deps}}
+func withDeps(d ...string) func(*v1.Module) { return func(m *v1.Module) { m.Spec.DependsOn = d } }
+
+func withLib(paths ...string) func(*v1.Module) {
+	return func(m *v1.Module) {
+		if m.Spec.Env == nil {
+			m.Spec.Env = &v1.ModuleEnv{}
+		}
+		if m.Spec.Env.PrependPath == nil {
+			m.Spec.Env.PrependPath = map[string]v1.PathList{}
+		}
+		m.Spec.Env.PrependPath[v1.EnvLDLibraryPath] = paths
+	}
 }
 
-var (
-	img = v1.ModuleSource{Image: &v1.ImageSource{Reference: "r/x@sha256:" + strings.Repeat("a", 64)}}
-	hst = v1.ModuleSource{Host: &v1.HostSource{Discover: v1.HostDiscover{Roots: []string{"libfab.so.1"}}}}
-	pvc = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "spack-apps", SubPath: "nccl/1"}}
-)
+func withBin(paths ...string) func(*v1.Module) {
+	return func(m *v1.Module) {
+		if m.Spec.Env == nil {
+			m.Spec.Env = &v1.ModuleEnv{}
+		}
+		if m.Spec.Env.PrependPath == nil {
+			m.Spec.Env.PrependPath = map[string]v1.PathList{}
+		}
+		m.Spec.Env.PrependPath[v1.EnvPath] = paths
+	}
+}
 
-// catalogue resolves every module so status annotations are the real format.
-func catalogue(t *testing.T, ms ...*v1.Module) fakeCatalogue {
+func withMask(paths ...string) func(*v1.Module) {
+	return func(m *v1.Module) { m.Spec.MaskPaths = paths }
+}
+
+func catalogue(t *testing.T, ms ...*v1.Module) map[string]*v1.Module {
 	t.Helper()
-	c := fakeCatalogue{}
+	c := map[string]*v1.Module{}
 	for _, m := range ms {
 		c[m.Name] = m
 	}
 	for _, m := range ms {
-		r, err := resolve.Resolve(m.Name, map[string]*v1.Module(c))
+		r, err := resolve.Resolve(m.Name, c)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -60,9 +74,12 @@ func catalogue(t *testing.T, ms ...*v1.Module) fakeCatalogue {
 	return c
 }
 
-// podFor builds the pod annotations admission would write for loading names.
-func podFor(c fakeCatalogue, containers string, names ...string) *api.PodSandbox {
-	anns := map[string]string{v1.AnnotationContainers: containers, v1.AnnotationRequiredPlugins: v1.RequiredPluginsValue}
+func podFor(c map[string]*v1.Module, load, containers string, names ...string) *api.PodSandbox {
+	anns := map[string]string{
+		v1.AnnotationLoad:            load,
+		v1.AnnotationContainers:      containers,
+		v1.AnnotationRequiredPlugins: v1.RequiredPluginsValue,
+	}
 	for _, n := range names {
 		for k, v := range c[n].Status.Resolved.Annotations {
 			anns[k] = v
@@ -73,182 +90,152 @@ func podFor(c fakeCatalogue, containers string, names ...string) *api.PodSandbox
 
 func ctr(name string, env ...string) *api.Container { return &api.Container{Name: name, Env: env} }
 
-func envOf(adj *api.ContainerAdjustment) map[string]string {
+func envOf(t *testing.T, adj *api.ContainerAdjustment) map[string]string {
+	t.Helper()
 	m := map[string]string{}
+	removed := map[string]bool{}
 	for _, kv := range adj.GetEnv() {
+		if k, isRem := api.IsMarkedForRemoval(kv.Key); isRem {
+			delete(m, k)
+			removed[k] = true
+			continue
+		}
+		if !removed[kv.Key] {
+			t.Errorf("env %s added without prior RemoveEnv", kv.Key)
+		}
 		m[kv.Key] = kv.Value
 	}
 	return m
 }
 
-func mountsOf(adj *api.ContainerAdjustment) map[string]*api.Mount {
-	m := map[string]*api.Mount{}
-	for _, mt := range adj.GetMounts() {
-		m[mt.Destination] = mt
-	}
-	return m
-}
+func TestAdjustImageChainAndMask(t *testing.T) {
+	nccl := mod("nccl", "2", withLib("lib"))
+	fab := mod("fab", "1", withLib("lib"), withBin("bin"))
+	ofi := mod("ofi", "1", withDeps("nccl-2", "fab-1"), withLib("lib"), withBin("bin"), withMask("/opt/amazon"))
+	c := catalogue(t, nccl, fab, ofi)
 
-func hostResult() discovery.Result {
-	return discovery.Result{Ready: true, GlibcRequired: "2.36",
-		Lib:  []discovery.Library{{Soname: "libfab.so.1", Path: "/usr/lib64/libfab.so.1.2"}},
-		Deps: []discovery.Library{{Soname: "libdep.so.1", Path: "/usr/lib64/libdep.so.1.0"}}}
-}
-
-func adjuster(c fakeCatalogue, h fakeHosts) *Adjuster {
-	return &Adjuster{Catalogue: c, Hosts: h, PVCs: fakePVCs{"spack-apps": "/var/lib/pv"}, NodeName: "n1", HookPath: "/opt/brics-modules/bin/module-hook"}
-}
-
-func TestAdjustImageAndHostModules(t *testing.T) {
-	nccl := mod("nccl", "2", img)
-	nccl.Spec.Env = &v1.ModuleEnv{PrependPath: map[string]v1.PathList{v1.EnvLDLibraryPath: {"lib"}}}
-	fab := mod("fab", "host", hst)
-	top := mod("ofi", "1", img, "nccl-2", "fab-host")
-	top.Spec.Env = &v1.ModuleEnv{PrependPath: map[string]v1.PathList{v1.EnvLDLibraryPath: {"lib"}}}
-	top.Spec.MaskPaths = []string{"/opt/amazon"}
-	c := catalogue(t, nccl, fab, top)
-
-	adj, err := adjuster(c, fakeHosts{"fab-host": hostResult()}).Adjust(podFor(c, "main", "ofi-1"), ctr("main", "LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/modules/nccl/2/lib"))
+	adj, err := (&Adjuster{}).Adjust(
+		podFor(c, "ofi-1", "main", "ofi-1"),
+		ctr("main", "LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/modules/nccl/2/lib", "PATH=/usr/local/bin:/usr/bin:/bin"),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := envOf(adj)
-	if want := "/opt/modules/ofi/1/lib:/opt/modules/fab/host/lib:/opt/modules/nccl/2/lib:/usr/local/cuda/lib64"; env["LD_LIBRARY_PATH"] != want {
-		t.Errorf("LD_LIBRARY_PATH = %q\nwant %q", env["LD_LIBRARY_PATH"], want)
+	env := envOf(t, adj)
+	if want := "/opt/modules/ofi/1/lib:/opt/modules/fab/1/lib:/opt/modules/nccl/2/lib:/usr/local/cuda/lib64"; env[v1.EnvLDLibraryPath] != want {
+		t.Errorf("LD_LIBRARY_PATH = %q\nwant %q", env[v1.EnvLDLibraryPath], want)
 	}
-	if env["BRICS_MODULES"] != "ofi-1:fab-host:nccl-2" {
-		t.Errorf("BRICS_MODULES = %q", env["BRICS_MODULES"])
+	if want := "/opt/modules/ofi/1/bin:/opt/modules/fab/1/bin:/usr/local/bin:/usr/bin:/bin"; env[v1.EnvPath] != want {
+		t.Errorf("PATH = %q\nwant %q", env[v1.EnvPath], want)
 	}
-	m := mountsOf(adj)
-	if b := m["/opt/modules/fab/host/lib/libfab.so.1"]; b == nil || b.Source != "/usr/lib64/libfab.so.1.2" || !reflect.DeepEqual(b.Options, []string{"bind", "ro", "nosuid", "nodev", "rprivate"}) {
-		t.Errorf("lib bind = %+v", b)
+	if want := "fab-1:nccl-2:ofi-1"; env[v1.EnvLoadedModules] != want {
+		t.Errorf("%s = %q, want %q", v1.EnvLoadedModules, env[v1.EnvLoadedModules], want)
 	}
-	if b := m["/opt/modules/fab/host/deps/libdep.so.1"]; b == nil || b.Source != "/usr/lib64/libdep.so.1.0" {
-		t.Errorf("deps bind = %+v", b)
-	}
-	if mk := m["/opt/amazon"]; mk == nil || mk.Type != "tmpfs" || !reflect.DeepEqual(mk.Options, []string{"ro", "nosuid", "nodev", "noexec", "size=0"}) {
-		t.Errorf("mask = %+v", mk)
-	}
-	hooks := adj.GetHooks().GetCreateContainer()
-	if len(hooks) != 1 || hooks[0].Path != "/opt/brics-modules/bin/module-hook" ||
-		!reflect.DeepEqual(hooks[0].Args, []string{"module-hook", "--deps", "/opt/modules/fab/host/deps", "--glibc", "fab-host=2.36"}) {
-		t.Errorf("hooks = %+v", hooks)
+	mounts := adj.GetMounts()
+	if len(mounts) != 1 || mounts[0].Destination != "/opt/amazon" || mounts[0].Type != "tmpfs" ||
+		!reflect.DeepEqual(mounts[0].Options, []string{"ro", "nosuid", "nodev", "noexec", "size=0"}) {
+		t.Errorf("mounts = %+v", mounts)
 	}
 }
 
-func TestAdjustTwoHostModules(t *testing.T) {
-	a, b := mod("fa", "host", hst), mod("fb", "host", hst)
+func TestAdjustPathFallbackWhenContainerHasNoPath(t *testing.T) {
+	tools := mod("tools", "1", withBin("bin"))
+	c := catalogue(t, tools)
+	adj, err := (&Adjuster{}).Adjust(podFor(c, "tools-1", "main", "tools-1"), ctr("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envOf(t, adj)
+	if want := "/opt/modules/tools/1/bin:" + DefaultPath; env[v1.EnvPath] != want {
+		t.Errorf("PATH = %q\nwant %q", env[v1.EnvPath], want)
+	}
+	if _, ok := env[v1.EnvLDLibraryPath]; ok {
+		t.Error("no lib field: LD_LIBRARY_PATH must not be set")
+	}
+}
+
+func TestAdjustPreservesUserLoadOrderOnEqualRank(t *testing.T) {
+	z := mod("zeta", "1", withLib("lib"))
+	a := mod("alpha", "2", withLib("lib"))
+	c := catalogue(t, z, a)
+
+	// Explicit module name and family-default name both preserve load order over alphabetical order.
+	adj, err := (&Adjuster{}).Adjust(podFor(c, "zeta-1, alpha", "main", "zeta-1", "alpha-2"), ctr("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envOf(t, adj)
+	if want := "/opt/modules/zeta/1/lib:/opt/modules/alpha/2/lib"; env[v1.EnvLDLibraryPath] != want {
+		t.Errorf("LD_LIBRARY_PATH = %q, want %q", env[v1.EnvLDLibraryPath], want)
+	}
+	if want := "zeta-1:alpha-2"; env[v1.EnvLoadedModules] != want {
+		t.Errorf("%s = %q, want %q", v1.EnvLoadedModules, env[v1.EnvLoadedModules], want)
+	}
+}
+
+func TestAdjustDeduplicatesMaskPaths(t *testing.T) {
+	a := mod("a", "1", withMask("/opt/amazon", "/opt/dup"))
+	b := mod("b", "1", withMask("/opt/dup", "/opt/other"))
 	c := catalogue(t, a, b)
-	rb := hostResult()
-	rb.GlibcRequired = ""
-	adj, err := adjuster(c, fakeHosts{"fa-host": hostResult(), "fb-host": rb}).Adjust(podFor(c, "main", "fa-host", "fb-host"), ctr("main"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hooks := adj.GetHooks().GetCreateContainer()
-	want := []string{"module-hook", "--deps", "/opt/modules/fa/host/deps", "--glibc", "fa-host=2.36", "--deps", "/opt/modules/fb/host/deps"}
-	if len(hooks) != 1 || !reflect.DeepEqual(hooks[0].Args, want) {
-		t.Errorf("hooks = %+v", hooks)
-	}
-}
 
-func TestAdjustHostModuleWithoutDeps(t *testing.T) {
-	c := catalogue(t, mod("fab", "host", hst))
-	r := hostResult()
-	r.Deps, r.GlibcRequired = nil, ""
-	adj, err := adjuster(c, fakeHosts{"fab-host": r}).Adjust(podFor(c, "main", "fab-host"), ctr("main"))
+	adj, err := (&Adjuster{}).Adjust(podFor(c, "a-1,b-1", "main", "a-1", "b-1"), ctr("main"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(adj.GetHooks().GetCreateContainer()) != 0 {
-		t.Error("no deps and no glibc requirement: no hook")
+	mounts := adj.GetMounts()
+	var dests []string
+	for _, mt := range mounts {
+		dests = append(dests, mt.Destination)
 	}
-}
-
-func TestAdjustPVCModule(t *testing.T) {
-	c := catalogue(t, mod("sp", "1", pvc))
-	adj, err := adjuster(c, nil).Adjust(podFor(c, "main", "sp-1"), ctr("main"))
-	if err != nil {
-		t.Fatal(err)
+	slices.Sort(dests)
+	if want := []string{"/opt/amazon", "/opt/dup", "/opt/other"}; !reflect.DeepEqual(dests, want) {
+		t.Errorf("mask destinations = %v, want %v", dests, want)
 	}
-	b := mountsOf(adj)["/opt/modules/sp/1"]
-	if b == nil || b.Source != "/var/lib/pv/nccl/1" || !reflect.DeepEqual(b.Options, []string{"rbind", "ro", "nosuid", "nodev", "rprivate"}) {
-		t.Errorf("pvc bind = %+v", b)
-	}
-	if _, ok := envOf(adj)["LD_LIBRARY_PATH"]; ok {
+	if _, ok := envOf(t, adj)[v1.EnvLDLibraryPath]; ok {
 		t.Error("no lib field: LD_LIBRARY_PATH must not be set")
 	}
 }
 
 func TestAdjustIgnoresPlainPodsAndUnlistedContainers(t *testing.T) {
-	c := catalogue(t, mod("x", "1", img))
-	a := adjuster(c, nil)
+	c := catalogue(t, mod("x", "1"))
+	a := &Adjuster{}
+	if adj, err := a.Adjust(&api.PodSandbox{}, ctr("main")); adj != nil || err != nil {
+		t.Errorf("empty pod: %v %v", adj, err)
+	}
 	if adj, err := a.Adjust(&api.PodSandbox{Annotations: map[string]string{"other": "1"}}, ctr("main")); adj != nil || err != nil {
 		t.Errorf("plain pod: %v %v", adj, err)
 	}
-	if adj, err := a.Adjust(podFor(c, "main", "x-1"), ctr("init-setup")); adj != nil || err != nil {
+	if adj, err := a.Adjust(podFor(c, "x-1", "main", "x-1"), ctr("init-setup")); adj != nil || err != nil {
 		t.Errorf("unlisted container: %v %v", adj, err)
 	}
 }
 
-func TestAdjustIgnoresPlainPods(t *testing.T) {
-	if adj, err := adjuster(fakeCatalogue{}, nil).Adjust(&api.PodSandbox{}, ctr("main")); adj != nil || err != nil {
-		t.Errorf("pod without annotations: %v %v", adj, err)
+func TestAdjustRejectsMisfiledFamilyAnnotation(t *testing.T) {
+	p := &api.PodSandbox{
+		Name:      "p",
+		Namespace: "ns",
+		Annotations: map[string]string{
+			v1.AnnotationContainers:           "main",
+			v1.AnnotationResolvedPrefix + "x": "y-1;rank=10;mount=/opt/modules/y/1",
+		},
 	}
-}
-
-func TestAdjustRejectsCatalogueMismatch(t *testing.T) {
-	x := mod("x", "1", img)
-	c := catalogue(t, x)
-	key := v1.AnnotationResolvedPrefix + "x"
-	a := adjuster(c, nil)
-	cases := map[string]func(*api.PodSandbox){
-		"forged field": func(p *api.PodSandbox) { p.Annotations[key] = "x-1;rank=10;src=host;mount=/opt/modules/x/1" },
-		"unknown":      func(p *api.PodSandbox) { p.Annotations[key] = "ghost-1;rank=10;src=image;mount=/g" },
-	}
-	for name, mutate := range cases {
-		p := podFor(c, "main", "x-1")
-		mutate(p)
-		_, err := a.Adjust(p, ctr("main"))
-		if err == nil || !strings.Contains(err.Error(), "does not match the Module catalogue") {
-			t.Errorf("%s: err = %v", name, err)
-		}
-	}
-	p := podFor(c, "main", "x-1")
-	x.Status.Resolved = nil // the Module became unresolved after admission
-	if _, err := a.Adjust(p, ctr("main")); err == nil || !strings.Contains(err.Error(), "does not match the Module catalogue") {
-		t.Errorf("unresolved module: err = %v", err)
-	}
-}
-
-func TestAdjustHostModuleNotReady(t *testing.T) {
-	c := catalogue(t, mod("fab", "host", hst))
-	for name, hosts := range map[string]fakeHosts{
-		"not discovered": {},
-		"not ready":      {"fab-host": {Message: "root libfab.so.1 not in /etc/ld.so.cache"}},
-	} {
-		_, err := adjuster(c, hosts).Adjust(podFor(c, "main", "fab-host"), ctr("main"))
-		if err == nil || !strings.HasPrefix(err.Error(), "host module fab-host is not available on node n1: ") {
-			t.Errorf("%s: err = %v", name, err)
-		}
-	}
-}
-
-func TestAdjustPVCNotConfigured(t *testing.T) {
-	m := mod("sp", "1", v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: "other", SubPath: "x"}})
-	c := catalogue(t, m)
-	_, err := adjuster(c, nil).Adjust(podFor(c, "main", "sp-1"), ctr("main"))
-	if err == nil || !strings.Contains(err.Error(), "pvc claim other is not mounted by module-nri; add it to nri.pvcs") {
+	if _, err := (&Adjuster{}).Adjust(p, ctr("main")); err == nil || !strings.Contains(err.Error(), "does not name a module of family") {
 		t.Errorf("err = %v", err)
 	}
 }
 
 func TestAdjustDeterministic(t *testing.T) {
-	c := catalogue(t, mod("a", "1", img), mod("b", "1", img), mod("fab", "host", hst))
-	a := adjuster(c, fakeHosts{"fab-host": hostResult()})
-	first, _ := a.Adjust(podFor(c, "main", "a-1", "b-1", "fab-host"), ctr("main"))
+	c := catalogue(t, mod("a", "1", withLib("lib")), mod("b", "1", withLib("lib")), mod("top", "1", withDeps("a-1", "b-1"), withLib("lib")))
+	a := &Adjuster{}
+	first, err := a.Adjust(podFor(c, "top-1", "main", "top-1"), ctr("main"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for range 20 {
-		again, _ := a.Adjust(podFor(c, "main", "a-1", "b-1", "fab-host"), ctr("main"))
+		again, err := a.Adjust(podFor(c, "top-1", "main", "top-1"), ctr("main"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !reflect.DeepEqual(first, again) {
 			t.Fatal("Adjust is not deterministic")
 		}
@@ -256,15 +243,43 @@ func TestAdjustDeterministic(t *testing.T) {
 }
 
 func TestParseValue(t *testing.T) {
-	v, err := ParseValue("aws-1.0;rank=20;src=pvc:spack/nccl/1;mount=/opt/modules/aws/1.0;lib=/a:/b;mask=/m")
+	v, err := ParseValue("aws-1.0;rank=20;mount=/opt/modules/aws/1.0;lib=/opt/modules/aws/1.0/lib:/opt/modules/aws/1.0/deps;bin=/opt/modules/aws/1.0/bin;mask=/opt/amazon:/usr/lib/m")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ModuleValue{Name: "aws-1.0", Rank: 20, Src: "pvc:spack/nccl/1", Mount: "/opt/modules/aws/1.0", Lib: []string{"/a", "/b"}, Mask: []string{"/m"}}
+	want := ModuleValue{
+		Name:  "aws-1.0",
+		Rank:  20,
+		Mount: "/opt/modules/aws/1.0",
+		Lib:   []string{"/opt/modules/aws/1.0/lib", "/opt/modules/aws/1.0/deps"},
+		Bin:   []string{"/opt/modules/aws/1.0/bin"},
+		Mask:  []string{"/opt/amazon", "/usr/lib/m"},
+	}
 	if !reflect.DeepEqual(v, want) {
 		t.Errorf("got %+v", v)
 	}
-	for _, bad := range []string{"", "x;rank=a;src=image;mount=/m", "x;src=image", "x;rank=10;junk;mount=/m"} {
+	for _, bad := range []string{
+		"",
+		"x;rank=a;mount=/opt/modules/x/1",
+		"x;mount=/opt/modules/x/1",
+		"x;rank=10;junk;mount=/opt/modules/x/1",
+		"x;rank=10;unknown=1;mount=/opt/modules/x/1",
+		"x;rank=10;rank=20;mount=/opt/modules/x/1",
+		"x;rank=10;mount=/etc/x",
+		"x;rank=10;mount=/opt/modules/../etc",
+		"x;rank=10;mount=/opt/modules/x/1;lib=/etc",
+		"x;rank=10;mount=/opt/modules/x/1;lib=/opt/modules/x/1/../y",
+		"x;rank=10;mount=/opt/modules/x/1;lib=",
+		"x;rank=10;mount=/opt/modules/x/1;bin=/usr/bin",
+		"x;rank=10;mount=/opt/modules/x/1;bin=/opt/modules/x/1/../bin",
+		"x;rank=10;mount=/opt/modules/x/1;bin=",
+		"x;rank=10;mount=/opt/modules/x/1;mask=/",
+		"x;rank=10;mount=/opt/modules/x/1;mask=/opt",
+		"x;rank=10;mount=/opt/modules/x/1;mask=/opt/modules/x/1",
+		"x;rank=10;mount=/opt/modules/x/1;mask=/proc/acpi",
+		"x;rank=10;mount=/opt/modules/x/1;mask=/etc/../opt",
+		"x;rank=10;mount=/opt/modules/x/1;mask=",
+	} {
 		if _, err := ParseValue(bad); err == nil {
 			t.Errorf("ParseValue(%q) must fail", bad)
 		}
@@ -286,5 +301,49 @@ func TestPrependLibraryPath(t *testing.T) {
 		if got := PrependLibraryPath(c.env, c.dirs); got != c.want {
 			t.Errorf("PrependLibraryPath(%v, %v) = %q, want %q", c.env, c.dirs, got, c.want)
 		}
+	}
+}
+
+func TestAdjustEphemeralContainerWithModuleMounts(t *testing.T) {
+	a := mod("a", "1", withLib("lib"))
+	b := mod("b", "1", withDeps("a-1"), withLib("lib"), withBin("bin"), withMask("/opt/mask"))
+	c := catalogue(t, a, b)
+	p := podFor(c, "b-1", "trainer", "b-1")
+
+	dbg := &api.Container{
+		Name:   "debug-abc",
+		Env:    []string{"PATH=/usr/local/bin:/usr/bin"},
+		Mounts: []*api.Mount{{Destination: "/opt/modules/a/1"}, {Destination: "/opt/modules/b/1"}},
+	}
+	adj, err := (&Adjuster{}).Adjust(p, dbg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adj == nil {
+		t.Fatal("expected adjustment for ephemeral container with all module mounts")
+	}
+	env := envOf(t, adj)
+	if want := "/opt/modules/b/1/lib:/opt/modules/a/1/lib"; env[v1.EnvLDLibraryPath] != want {
+		t.Errorf("LD_LIBRARY_PATH = %q, want %q", env[v1.EnvLDLibraryPath], want)
+	}
+	if want := "/opt/modules/b/1/bin:/usr/local/bin:/usr/bin"; env[v1.EnvPath] != want {
+		t.Errorf("PATH = %q, want %q", env[v1.EnvPath], want)
+	}
+	if want := "a-1:b-1"; env[v1.EnvLoadedModules] != want {
+		t.Errorf("%s = %q, want %q", v1.EnvLoadedModules, env[v1.EnvLoadedModules], want)
+	}
+	if len(adj.GetMounts()) != 1 || adj.GetMounts()[0].Destination != "/opt/mask" {
+		t.Errorf("mounts = %+v", adj.GetMounts())
+	}
+
+	missing := &api.Container{
+		Name:   "debug-xyz",
+		Mounts: []*api.Mount{{Destination: "/opt/modules/a/1"}},
+	}
+	if adj, err := (&Adjuster{}).Adjust(p, missing); adj != nil || err != nil {
+		t.Errorf("container missing a module mount must return nil, nil; got %v, %v", adj, err)
+	}
+	if adj, err := (&Adjuster{}).Adjust(p, ctr("debug-none")); adj != nil || err != nil {
+		t.Errorf("container with no module mounts must return nil, nil; got %v, %v", adj, err)
 	}
 }

@@ -2,31 +2,55 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: pods.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
     {{- include "k8s-modules.podPolicyNamespaces" . | nindent 4 }}
     resourceRules:
-    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, pods/status]}
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, pods/status, pods/ephemeralcontainers]}
   matchConditions:
   - name: has-module-annotations
     expression: >-
       (has(object.metadata.annotations) && object.metadata.annotations.exists(k,
-        k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k.startsWith('required-plugins.noderesource.dev'))) ||
+        k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k == 'modules.isambard.ac.uk/load-containers' || k.endsWith('.noderesource.dev') || k.contains('.noderesource.dev/'))) ||
       (request.operation == 'UPDATE' && has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k,
-        k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k.startsWith('required-plugins.noderesource.dev')))
+        k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k == 'modules.isambard.ac.uk/load-containers' || k.endsWith('.noderesource.dev') || k.contains('.noderesource.dev/')))
   variables:
   - name: anns
     expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
   - name: oldAnns
     expression: "request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+  - name: hasLoad
+    expression: "'modules.isambard.ac.uk/load' in variables.anns"
   - name: requested
-    expression: "'modules.isambard.ac.uk/load' in variables.anns ? variables.anns['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != '') : []"
+    expression: "variables.hasLoad ? variables.anns['modules.isambard.ac.uk/load'].split(',').map(s, s.trim()).filter(s, s != '') : []"
   - name: badNames
     expression: "variables.requested.filter(r, r.size() > 61 || !r.matches('^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'))"
+  - name: selected
+    expression: >-
+      'modules.isambard.ac.uk/load-containers' in variables.anns ?
+        variables.anns['modules.isambard.ac.uk/load-containers'].split(',').map(s, s.trim()).filter(s, s != '') :
+        object.spec.containers.map(c, c.name)
+  - name: badContainers
+    expression: "variables.selected.filter(n, !object.spec.containers.exists(c, c.name == n))"
+  - name: targets
+    expression: "object.spec.containers.filter(c, c.name in variables.selected)"
   - name: hasResolved
     expression: "variables.anns.exists(k, k.startsWith('resolved.modules.isambard.ac.uk/'))"
+  - name: hasInternalAnns
+    expression: >-
+      variables.hasResolved ||
+      variables.anns.exists(k, k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers')
+  - name: hasModuleAnns
+    expression: >-
+      variables.hasLoad || variables.hasInternalAnns || 'modules.isambard.ac.uk/load-containers' in variables.anns
+  - name: oldHasModuleAnns
+    expression: >-
+      variables.oldAnns.exists(k,
+        k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') ||
+        k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' ||
+        k == 'modules.isambard.ac.uk/load-containers')
   - name: misfiled
     # 32 == len('resolved.modules.isambard.ac.uk/'); a value must name a module
     # of its key's family, or no Module would compare it with anything.
@@ -38,11 +62,33 @@ spec:
       variables.requested.filter(r,
         !(('resolved.modules.isambard.ac.uk/' + r) in variables.anns) &&
         !variables.anns.exists(k, k.startsWith('resolved.modules.isambard.ac.uk/') && variables.anns[k].startsWith(r + ';')))
+  - name: unmountedResolved
+    expression: >-
+      variables.anns.filter(k, k.startsWith('resolved.modules.isambard.ac.uk/') &&
+        variables.anns[k].startsWith(k.substring(32) + '-') &&
+        !((has(object.spec.volumes) ? object.spec.volumes : []).exists(v,
+          has(v.image) &&
+          variables.targets.all(c,
+            has(c.volumeMounts) &&
+            c.volumeMounts.exists(m,
+              m.name == v.name &&
+              m.mountPath == ('/opt/modules/' + k.substring(32) + '/' + variables.anns[k].split(';')[0].substring(k.substring(32).size() + 1)) &&
+              has(m.readOnly) && m.readOnly
+            )
+          )
+        ))
+      )
+  - name: reqPluginsRaw
+    expression: "'required-plugins.noderesource.dev/pod' in variables.anns ? variables.anns['required-plugins.noderesource.dev/pod'].trim() : ''"
   validations:
+  - expression: "request.operation != 'CREATE' || !variables.hasLoad || variables.requested.size() > 0"
+    message: "modules.isambard.ac.uk/load selects no modules"
   - expression: "request.operation != 'CREATE' || variables.requested.size() <= 32"
     message: "modules.isambard.ac.uk/load lists more than 32 modules"
   - expression: "request.operation != 'CREATE' || variables.badNames.size() == 0"
     messageExpression: "'invalid module name \"' + variables.badNames[0] + '\" in modules.isambard.ac.uk/load'"
+  - expression: "request.operation != 'CREATE' || !variables.hasInternalAnns || variables.hasLoad"
+    message: "resolved.modules.isambard.ac.uk/*, env.modules.isambard.ac.uk/* and modules.isambard.ac.uk/containers annotations require modules.isambard.ac.uk/load"
   - expression: "request.operation != 'CREATE' || variables.badNames.size() > 0 || variables.unknown.size() == 0"
     messageExpression: >-
       'module "' + variables.unknown[0] + '" was not loaded: not found, not resolved, not permitted in namespace "' +
@@ -50,37 +96,83 @@ spec:
   - expression: "request.operation != 'CREATE' || variables.misfiled.size() == 0"
     messageExpression: >-
       'annotation ' + variables.misfiled[0] + ' must name a module of family "' + variables.misfiled[0].substring(32) + '"'
+  - expression: "request.operation != 'CREATE' || variables.badContainers.size() == 0"
+    messageExpression: >-
+      'modules.isambard.ac.uk/load-containers names "' + variables.badContainers[0] + '", which is not a container in spec.containers'
   - expression: >-
-      request.operation != 'UPDATE' || (
-        variables.oldAnns.all(k,
-          !(k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k.startsWith('required-plugins.noderesource.dev')) ||
-          (k in variables.anns && variables.anns[k] == variables.oldAnns[k])) &&
-        variables.anns.all(k,
-          !(k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k.startsWith('required-plugins.noderesource.dev')) ||
-          k in variables.oldAnns))
-    message: "module annotations (modules.isambard.ac.uk/load, resolved.modules.isambard.ac.uk/*, env.modules.isambard.ac.uk/*, modules.isambard.ac.uk/containers, required-plugins.noderesource.dev*) cannot be changed after the pod is created"
+      request.operation != 'CREATE' || !('modules.isambard.ac.uk/load-containers' in variables.anns) ||
+      variables.badContainers.size() > 0 || variables.targets.size() > 0
+    message: "modules.isambard.ac.uk/load-containers selects no containers"
+  - expression: >-
+      request.operation != 'CREATE' || variables.misfiled.size() > 0 || variables.badContainers.size() > 0 ||
+      variables.targets.size() == 0 || variables.unmountedResolved.size() == 0
+    messageExpression: >-
+      'annotation ' + variables.unmountedResolved[0] + ' has no matching read-only image volume mount on target containers'
   - expression: >-
       request.operation != 'CREATE' || !variables.hasResolved ||
       ('modules.isambard.ac.uk/containers' in variables.anns &&
-       variables.anns['modules.isambard.ac.uk/containers'] == object.spec.containers.map(c, c.name).join(','))
-    message: "modules.isambard.ac.uk/containers must list the pod's containers (the module admission policy sets it)"
+       variables.anns['modules.isambard.ac.uk/containers'] == variables.targets.map(c, c.name).join(','))
+    message: "modules.isambard.ac.uk/containers must list the containers selected by modules.isambard.ac.uk/load-containers, or all containers when it is unset (the module admission policy sets it)"
   - expression: >-
       request.operation != 'CREATE' || !variables.hasResolved ||
       ('required-plugins.noderesource.dev/pod' in variables.anns &&
-       variables.anns['required-plugins.noderesource.dev/pod'] == '["modules"]')
-    message: "required-plugins.noderesource.dev/pod must be [\"modules\"] on pods that load modules"
-  # NRI's validator prefers /container.<name> and the bare key over /pod,
-  # so either would let a module pod start without the plugin.
+       variables.reqPluginsRaw.matches('^\\[\\s*"[A-Za-z0-9._-]+"(\\s*,\\s*"[A-Za-z0-9._-]+")*\\s*\\]$') &&
+       '"modules"' in variables.reqPluginsRaw.substring(1, variables.reqPluginsRaw.size() - 1).split(',').map(s, s.trim()))
+    message: "required-plugins.noderesource.dev/pod must be a JSON array containing \"modules\" on pods that load modules"
   - expression: >-
       request.operation != 'CREATE' || !variables.hasResolved ||
-      !variables.anns.exists(k, k.startsWith('required-plugins.noderesource.dev') && k != 'required-plugins.noderesource.dev/pod')
-    message: "pods that load modules may not set other required-plugins.noderesource.dev annotations"
+      !variables.anns.exists(k, k != 'required-plugins.noderesource.dev/pod' && (k.endsWith('.noderesource.dev') || k.contains('.noderesource.dev/')))
+    message: "pods that load modules may not set other *.noderesource.dev annotations"
+  - expression: >-
+      request.operation != 'UPDATE' || (
+        variables.oldAnns.all(k,
+          !(k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k == 'modules.isambard.ac.uk/load-containers' || ((variables.hasModuleAnns || variables.oldHasModuleAnns) && (k.endsWith('.noderesource.dev') || k.contains('.noderesource.dev/')))) ||
+          (k in variables.anns && variables.anns[k] == variables.oldAnns[k])) &&
+        variables.anns.all(k,
+          !(k == 'modules.isambard.ac.uk/load' || k.startsWith('resolved.modules.isambard.ac.uk/') || k.startsWith('env.modules.isambard.ac.uk/') || k == 'modules.isambard.ac.uk/containers' || k == 'modules.isambard.ac.uk/load-containers' || ((variables.hasModuleAnns || variables.oldHasModuleAnns) && (k.endsWith('.noderesource.dev') || k.contains('.noderesource.dev/')))) ||
+          k in variables.oldAnns))
+    message: "module annotations (modules.isambard.ac.uk/load, resolved.modules.isambard.ac.uk/*, env.modules.isambard.ac.uk/*, modules.isambard.ac.uk/containers, modules.isambard.ac.uk/load-containers, *.noderesource.dev*) cannot be changed after the pod is created"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: pods.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   policyName: pods.modules.isambard.ac.uk
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pod-bindings.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    {{- include "k8s-modules.podPolicyNamespaces" . | nindent 4 }}
+    resourceRules:
+    - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods/binding]}
+  matchConditions:
+  - name: has-annotations
+    expression: "has(object.metadata.annotations)"
+  validations:
+  - expression: >-
+      !object.metadata.annotations.exists(k,
+        k == 'modules.isambard.ac.uk/load' ||
+        k.startsWith('resolved.modules.isambard.ac.uk/') ||
+        k.startsWith('env.modules.isambard.ac.uk/') ||
+        k == 'modules.isambard.ac.uk/containers' ||
+        k == 'modules.isambard.ac.uk/load-containers' ||
+        k.endsWith('.noderesource.dev') ||
+        k.contains('.noderesource.dev/'))
+    message: "pods/binding may not set module or noderesource.dev annotations"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pod-bindings.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  policyName: pod-bindings.modules.isambard.ac.uk
   validationActions: [Deny]

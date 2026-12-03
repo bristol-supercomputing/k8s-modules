@@ -6,6 +6,8 @@ import (
 
 	api "github.com/containerd/nri/pkg/api"
 	"github.com/go-logr/logr"
+
+	v1 "github.com/isambard-sc/k8s-modules/api/v1alpha1"
 )
 
 // Plugin is the NRI stub handler.
@@ -22,16 +24,23 @@ func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, ctr *ap
 		return nil, nil, fmt.Errorf("modules: %w", err)
 	}
 	if adj != nil {
-		p.Log.Info("applied modules", "container", id, "modules", envValue(adj, "BRICS_MODULES"))
+		p.Log.Info("applied modules", "container", id, "modules", envValue(adj, v1.EnvLoadedModules))
 	}
 	return adj, nil, nil
 }
 
 func envValue(adj *api.ContainerAdjustment, key string) string {
+	val := ""
 	for _, kv := range adj.GetEnv() {
+		if k, removed := api.IsMarkedForRemoval(kv.Key); removed {
+			if k == key {
+				val = ""
+			}
+			continue
+		}
 		if kv.Key == key {
-			return kv.Value
+			val = kv.Value
 		}
 	}
-	return ""
+	return val
 }

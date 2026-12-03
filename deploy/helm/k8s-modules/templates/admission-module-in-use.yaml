@@ -1,0 +1,27 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: module-in-use.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  paramKind: {apiVersion: modules.isambard.ac.uk/v1alpha1, kind: Module}
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [modules.isambard.ac.uk], apiVersions: [v1alpha1], operations: [DELETE], resources: [modules]}
+  matchConditions:
+  - name: depended-on
+    expression: "has(params.spec.dependsOn) && oldObject.metadata.name in params.spec.dependsOn"
+  validations:
+  - expression: "params.metadata.name == oldObject.metadata.name || !(has(params.status) && has(params.status.resolved))"
+    messageExpression: "'cannot delete module \"' + oldObject.metadata.name + '\": resolved module \"' + params.metadata.name + '\" depends on it'"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: module-in-use.modules.isambard.ac.uk
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
+spec:
+  policyName: module-in-use.modules.isambard.ac.uk
+  validationActions: [Deny]
+  paramRef: {selector: {}, parameterNotFoundAction: Allow}

@@ -1,7 +1,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ .Release.Name }}-module-controller
+  name: {{ printf "%s-module-controller" .Release.Name | quote }}
   labels: {{- include "k8s-modules.labels" . | nindent 4 }}
 rules:
 - apiGroups: [modules.isambard.ac.uk]
@@ -10,42 +10,20 @@ rules:
 - apiGroups: [modules.isambard.ac.uk]
   resources: [modules/status]
   verbs: [update, patch]
-- apiGroups: [modules.isambard.ac.uk]
-  resources: [modulenodereports]
-  verbs: [get, list, watch]
-- apiGroups: [""]
-  resources: [nodes]
-  verbs: [get, list, watch, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ .Release.Name }}-module-controller
+  name: {{ printf "%s-module-controller" .Release.Name | quote }}
   labels: {{- include "k8s-modules.labels" . | nindent 4 }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ .Release.Name }}-module-controller}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-module-controller" .Release.Name | quote }}
 subjects:
-- {kind: ServiceAccount, name: module-controller, namespace: {{ .Release.Namespace }}}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: module-controller-pvcs
-  namespace: {{ .Values.modulesNamespace }}
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
-rules:
-- apiGroups: [""]
-  resources: [persistentvolumeclaims]
-  verbs: [get, list, watch]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: module-controller-pvcs
-  namespace: {{ .Values.modulesNamespace }}
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: module-controller-pvcs}
-subjects:
-- {kind: ServiceAccount, name: module-controller, namespace: {{ .Release.Namespace }}}
+- kind: ServiceAccount
+  name: module-controller
+  namespace: {{ .Release.Namespace | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -67,6 +45,11 @@ metadata:
   name: module-controller-leader-election
   namespace: {{ .Release.Namespace }}
   labels: {{- include "k8s-modules.labels" . | nindent 4 }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: module-controller-leader-election}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: module-controller-leader-election
 subjects:
-- {kind: ServiceAccount, name: module-controller, namespace: {{ .Release.Namespace }}}
+- kind: ServiceAccount
+  name: module-controller
+  namespace: {{ .Release.Namespace | quote }}

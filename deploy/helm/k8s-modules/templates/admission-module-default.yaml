@@ -2,7 +2,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: module-default.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   paramKind: {apiVersion: modules.isambard.ac.uk/v1alpha1, kind: Module}
@@ -22,7 +22,7 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: module-default.modules.isambard.ac.uk
-  labels: {{- include "k8s-modules.labels" . | nindent 4 }}
+  labels: {{- include "k8s-modules.commonLabels" . | nindent 4 }}
 spec:
   policyName: module-default.modules.isambard.ac.uk
   validationActions: [Deny]

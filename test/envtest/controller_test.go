@@ -1,13 +1,14 @@
 package integration
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/isambard-sc/k8s-modules/api/v1alpha1"
 )
@@ -29,26 +30,107 @@ func TestControllerResolvesChain(t *testing.T) {
 
 func TestControllerLateDependency(t *testing.T) {
 	a, dep := newFamily("late"), newFamily("late-dep")
-	create(t, imageModule(a, "1", withDeps(dep+"-1")))
+	am := imageModule(a, "1", withDeps(dep+"-1"))
+	if err := k8s.Create(ctx, am); err != nil {
+		t.Fatal(err)
+	}
+	dm := imageModule(dep, "1")
+	if err := k8s.Create(ctx, dm); err != nil {
+		t.Fatal(err)
+	}
+	// Delete parent before dependency so module-in-use allows cleanup.
+	t.Cleanup(func() {
+		_ = k8s.Delete(ctx, am)
+		_ = k8s.Delete(ctx, dm)
+	})
+	_ = am
+	waitResolved(t, a+"-1")
+}
+
+func TestControllerLateDependencyInitiallyMissing(t *testing.T) {
+	a, dep := newFamily("latemiss"), newFamily("latemiss-dep")
+	am := imageModule(a, "1", withDeps(dep+"-1"))
+	if err := k8s.Create(ctx, am); err != nil {
+		t.Fatal(err)
+	}
+	dm := imageModule(dep, "1")
+	t.Cleanup(func() {
+		_ = k8s.Delete(ctx, am)
+		_ = k8s.Delete(ctx, dm)
+	})
 	m := waitCondition(t, a+"-1", v1.ConditionResolved, metav1.ConditionFalse, "DependencyNotFound")
 	if m.Status.Resolved != nil {
 		t.Error("unresolved module must have no status.resolved")
 	}
 	waitCondition(t, a+"-1", v1.ConditionConflictFree, metav1.ConditionUnknown, "NotEvaluated")
-	create(t, imageModule(dep, "1"))
+	if err := k8s.Create(ctx, dm); err != nil {
+		t.Fatal(err)
+	}
 	waitResolved(t, a+"-1")
 }
 
-func TestControllerDeletedDependency(t *testing.T) {
-	a, dep := newFamily("del"), newFamily("del-dep")
-	d := imageModule(dep, "1")
-	create(t, d)
-	create(t, imageModule(a, "1", withDeps(dep+"-1")))
-	waitResolved(t, a+"-1")
-	if err := k8s.Delete(ctx, d); err != nil {
+func TestControllerDeletedUnresolvedDependency(t *testing.T) {
+	a, b, c := newFamily("del-a"), newFamily("del-b"), newFamily("del-c")
+	bm := imageModule(b, "1", withDeps(c+"-1"))
+	create(t, bm)
+	create(t, imageModule(a, "1", withDeps(b+"-1")))
+	waitCondition(t, a+"-1", v1.ConditionResolved, metav1.ConditionFalse, "DependencyNotFound")
+	// b-1 is unresolved, so module-in-use permits deleting it; a-1 updates its missing dependency.
+	if err := k8s.Delete(ctx, bm); err != nil {
 		t.Fatal(err)
 	}
-	waitCondition(t, a+"-1", v1.ConditionResolved, metav1.ConditionFalse, "DependencyNotFound")
+	eventually(t, 10*time.Second, func() error {
+		cur := &v1.Module{}
+		if err := k8s.Get(ctx, client.ObjectKey{Name: a + "-1"}, cur); err != nil {
+			return err
+		}
+		cond := findCond(cur, v1.ConditionResolved)
+		if !strings.Contains(cond.Message, `"`+b+`-1"`) {
+			return fmt.Errorf("message = %q, want missing %s-1", cond.Message, b)
+		}
+		return nil
+	})
+}
+
+func TestModuleDeleteBlockedWhenInUse(t *testing.T) {
+	dep, parent := newFamily("inuse-dep"), newFamily("inuse-top")
+	dm := imageModule(dep, "1")
+	pm := imageModule(parent, "1", withDeps(dep+"-1"))
+	create(t, dm)
+	create(t, pm)
+	waitResolved(t, parent+"-1")
+
+	eventually(t, 10*time.Second, func() error {
+		err := k8s.Delete(ctx, dm.DeepCopy())
+		if err == nil {
+			return fmt.Errorf("deleting dependency while parent resolved was allowed")
+		}
+		if !strings.Contains(err.Error(), "cannot delete module") {
+			return err
+		}
+		return nil
+	})
+
+	if err := k8s.Delete(ctx, pm.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, func() error {
+		return client.IgnoreNotFound(k8s.Delete(ctx, dm.DeepCopy()))
+	})
+
+	// Unresolved cycle members can still be deleted without deadlocking.
+	ca, cb := newFamily("delcyc-a"), newFamily("delcyc-b")
+	ma := imageModule(ca, "1", withDeps(cb+"-1"))
+	mb := imageModule(cb, "1", withDeps(ca+"-1"))
+	create(t, ma)
+	create(t, mb)
+	waitCondition(t, ca+"-1", v1.ConditionResolved, metav1.ConditionFalse, "DependencyCycle")
+	if err := k8s.Delete(ctx, ma.DeepCopy()); err != nil {
+		t.Fatalf("delete cycle member a: %v", err)
+	}
+	if err := k8s.Delete(ctx, mb.DeepCopy()); err != nil {
+		t.Fatalf("delete cycle member b: %v", err)
+	}
 }
 
 func TestControllerCycle(t *testing.T) {
@@ -82,48 +164,6 @@ func TestControllerConflicts(t *testing.T) {
 	if msg := findCond(m, v1.ConditionConflictFree).Message; !strings.Contains(msg, "NCCL_ALGO") {
 		t.Errorf("message %q does not name the variable", msg)
 	}
-}
-
-func TestControllerPVC(t *testing.T) {
-	missing, rwo, rox, dependent := newFamily("pvc-missing"), newFamily("pvc-rwo"), newFamily("pvc-rox"), newFamily("pvc-dep")
-	pvcModule := func(fam, claim string) *v1.Module {
-		m := imageModule(fam, "1")
-		m.Spec.Source = v1.ModuleSource{PVC: &v1.PVCSource{ClaimName: claim, SubPath: "x"}}
-		return m
-	}
-	pvc := func(name string, mode corev1.PersistentVolumeAccessMode) *corev1.PersistentVolumeClaim {
-		return &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: modulesNamespace},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes: []corev1.PersistentVolumeAccessMode{mode},
-				Resources:   corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}},
-			},
-		}
-	}
-
-	create(t, pvcModule(missing, missing))
-	m := waitCondition(t, missing+"-1", v1.ConditionResolved, metav1.ConditionFalse, "PVCInvalid")
-	if msg := findCond(m, v1.ConditionResolved).Message; !strings.Contains(msg, "does not exist") {
-		t.Errorf("message %q", msg)
-	}
-
-	create(t, pvc(rwo, corev1.ReadWriteOnce))
-	create(t, pvcModule(rwo, rwo))
-	m = waitCondition(t, rwo+"-1", v1.ConditionResolved, metav1.ConditionFalse, "PVCInvalid")
-	if msg := findCond(m, v1.ConditionResolved).Message; !strings.Contains(msg, "ReadOnlyMany") {
-		t.Errorf("message %q", msg)
-	}
-
-	create(t, pvc(rox, corev1.ReadOnlyMany))
-	create(t, pvcModule(rox, rox))
-	waitResolved(t, rox+"-1")
-
-	// A dependent of a pvc module is checked too, and recovers when the PVC appears.
-	create(t, imageModule(dependent, "1", withDeps(missing+"-1")))
-	waitCondition(t, dependent+"-1", v1.ConditionResolved, metav1.ConditionFalse, "PVCInvalid")
-	create(t, pvc(missing, corev1.ReadOnlyMany))
-	waitResolved(t, dependent+"-1")
-	waitResolved(t, missing+"-1")
 }
 
 func findCond(m *v1.Module, typ string) *metav1.Condition {
